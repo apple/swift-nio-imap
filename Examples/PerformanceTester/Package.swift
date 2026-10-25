@@ -16,12 +16,16 @@ import PackageDescription
 // Library under test: this tree by default. `IMAP_BASELINE_PATH=<pre-migration checkout>` measures
 // that checkout instead and defines `IMAP_LEGACY_BUFFERS` to compile the matching driver half. Case
 // names are the same on both sides, so `benchmark baseline compare` pairs them.
+//
+// Only `IMAPCorpus` and `IMAPDispatchClient` are declared in that configuration. The rest of the
+// suite names the post-migration model, which does not exist on `main`, so it cannot compile there
+// and there is nothing to gain by trying.
 let baselinePath = Context.environment["IMAP_BASELINE_PATH"]
 let libraryPath = baselinePath ?? "../.."
 
 // Corpora, as wire bytes and wire text. Portable across both library versions on purpose: it names
 // no type the migration changed, so the two configurations are fed byte-identical input.
-let targets: [Target] = [
+var targets: [Target] = [
     .target(
         name: "IMAPCorpus",
         dependencies: [
@@ -45,6 +49,34 @@ let targets: [Target] = [
         ]
     ),
 ]
+
+if baselinePath == nil {
+    targets += [
+        // Corpora and drivers shared by the benchmark targets. Deliberately has no dependency
+        // on `Benchmark`, so the same code can be driven from a plain executable or a test.
+        .target(
+            name: "IMAPBenchmarkSupport",
+            dependencies: [
+                "IMAPCorpus",
+                .product(name: "NIOIMAP", package: "swift-nio-imap"),
+                .product(name: "NIO", package: "swift-nio"),
+            ]
+        ),
+        .executableTarget(
+            name: "IMAPParsing",
+            dependencies: [
+                "IMAPBenchmarkSupport",
+                .product(name: "NIOIMAP", package: "swift-nio-imap"),
+                .product(name: "NIO", package: "swift-nio"),
+                .product(name: "Benchmark", package: "benchmark"),
+            ],
+            path: "Benchmarks/IMAPParsing",
+            plugins: [
+                .plugin(name: "BenchmarkPlugin", package: "benchmark")
+            ]
+        ),
+    ]
+}
 
 let package = Package(
     name: "imap-performance-tester-example",
