@@ -15,7 +15,8 @@ import PackageDescription
 
 // Library under test: this tree by default. `IMAP_BASELINE_PATH=<pre-migration checkout>` measures
 // that checkout instead and defines `IMAP_LEGACY_BUFFERS` to compile the matching driver half. Case
-// names are the same on both sides, so `benchmark baseline compare` pairs them.
+// names are the same on both sides, so `benchmark baseline compare` pairs them. See
+// `dev/compare-dispatch-client.sh`.
 //
 // Only `IMAPCorpus` and `IMAPDispatchClient` are declared in that configuration. The rest of the
 // suite names `IMAPOutputBuffer`, `IMAPBufferList` and the post-migration model, none of which exist
