@@ -305,8 +305,8 @@ extension GrammarParser {
                 let att = try self.parseFlagExtension(buffer: &buffer, tracker: tracker)
                 results.append(.init(unchecked: att))
             }
-        } catch {
-            // do nothing
+        } catch is ParserError {
+            // The list ends at the first flag that does not parse.
         }
         return results
     }

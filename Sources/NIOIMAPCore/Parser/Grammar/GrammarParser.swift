@@ -2727,6 +2727,7 @@ extension GrammarParser {
             do {
                 try parseTaggedExtensionComplex_string(into: &into, buffer: &buffer, tracker: tracker)
             } catch is ParserError {
+                // Only a mismatch means "try the bracketed form"; an astring never starts with `(`.
                 buffer = save
                 try parseTaggedExtensionComplex_bracketed(into: &into, buffer: &buffer, tracker: tracker)
             }
@@ -2966,12 +2967,11 @@ extension GrammarParser {
             tracker: StackTracker
         ) throws -> [MailboxFilter] {
             var sources = [try parseFilterMailboxes(buffer: &buffer, tracker: tracker)]
-            while let anotherSource = try buffer.parseOptional(
+            try buffer.forEachRepetition(
                 tracker: tracker,
-                parser: { try parseExtendedSearchSourceOptions_spaceFilter(buffer: &$0, tracker: $1) }
-            ) {
-                sources.append(anotherSource)
-            }
+                parser: { try parseExtendedSearchSourceOptions_spaceFilter(buffer: &$0, tracker: $1) },
+                { sources.append($0) }
+            )
             return sources
         }
 
