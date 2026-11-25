@@ -14,13 +14,14 @@ import PackageDescription
 // dependency.
 
 // Library under test: this tree by default. `IMAP_BASELINE_PATH=<pre-migration checkout>` measures
-// that checkout instead and defines `IMAP_LEGACY_BUFFERS` to compile the matching driver half. Case
-// names are the same on both sides, so `benchmark baseline compare` pairs them. See
+// that checkout instead and defines `IMAP_LEGACY_BUFFERS` to compile the matching half of each driver.
+// Case names are the same on both sides, so `benchmark baseline compare` pairs them. See
 // `dev/compare-dispatch-client.sh`.
 //
-// Only `IMAPCorpus` and `IMAPDispatchClient` are declared in that configuration. The rest of the
-// suite names `IMAPOutputBuffer`, `IMAPBufferList` and the post-migration model, none of which exist
-// on `main`, so it cannot compile there and there is nothing to gain by trying.
+// Only `IMAPCorpus`, `IMAPDispatchClient` and `IMAPByteBufferClient` are declared in that
+// configuration. The rest of the suite names `IMAPOutputBuffer`, `IMAPBufferList` and the
+// post-migration model, none of which exist on `main`, so it cannot compile there and there is
+// nothing to gain by trying.
 let baselinePath = Context.environment["IMAP_BASELINE_PATH"]
 let libraryPath = baselinePath ?? "../.."
 
@@ -44,6 +45,22 @@ var targets: [Target] = [
             .product(name: "Benchmark", package: "benchmark"),
         ],
         path: "Benchmarks/IMAPDispatchClient",
+        swiftSettings: baselinePath != nil ? [.define("IMAP_LEGACY_BUFFERS")] : [],
+        plugins: [
+            .plugin(name: "BenchmarkPlugin", package: "benchmark")
+        ]
+    ),
+    // The same comparison for a client whose transport is `ByteBuffer` throughout, as a NIO `Channel`
+    // client's is. Same two-way split, same `IMAP_LEGACY_BUFFERS` switch.
+    .executableTarget(
+        name: "IMAPByteBufferClient",
+        dependencies: [
+            "IMAPCorpus",
+            .product(name: "NIOIMAP", package: "swift-nio-imap"),
+            .product(name: "NIO", package: "swift-nio"),
+            .product(name: "Benchmark", package: "benchmark"),
+        ],
+        path: "Benchmarks/IMAPByteBufferClient",
         swiftSettings: baselinePath != nil ? [.define("IMAP_LEGACY_BUFFERS")] : [],
         plugins: [
             .plugin(name: "BenchmarkPlugin", package: "benchmark")
