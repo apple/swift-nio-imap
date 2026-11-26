@@ -29,26 +29,44 @@ let badOS = { fatalError("unsupported OS") }()
 import struct OrderedCollections.OrderedDictionary
 
 extension GrammarParser {
+    /// A top-level `body`: `.valid` if it parses and is no longer than ``bodyStructureSizeLimit``, `.invalid` otherwise.
+    ///
+    /// It checks the length after parsing, so the outcome depends on the body and not on how much of it a
+    /// read happened to deliver: ``ResponseParser`` skips a body over the limit that is still arriving, and
+    /// this reports the same one as `.invalid` when it arrives whole.
+    ///
+    /// - Throws: ``ParseFailure/bodyStructureSizeExceeded(_:)`` past ``bodyStructureMaximumSize``;
+    ///   ``ParseFailure/incomplete`` until the body has arrived; ``ParseFailure/mismatch(_:)`` if it is not
+    ///   even balanced.
     func parseMessageAttributeBody(
         buffer: inout ParseInput,
         tracker: StackTracker
     ) throws(ParseFailure) -> MessageAttribute.BodyStructure {
-        func parseValid(
-            buffer: inout ParseInput,
-            tracker: StackTracker
-        ) throws(ParseFailure) -> MessageAttribute.BodyStructure {
-            try .valid(self.parseBody(buffer: &buffer, tracker: tracker))
-        }
-
+        let beforeBody = copy buffer
+        let start = buffer.consumed
+        let body: BodyStructure
         do {
-            return try .valid(self.parseBody(buffer: &buffer, tracker: tracker))
+            body = try self.parseBody(buffer: &buffer, tracker: tracker)
         } catch .noForwardProgress(let error) {
             throw .noForwardProgress(error)
         } catch {
-            // Re-try parsing as an invalid body response.
+            // Skip it as an invalid body instead.
             // This may throw either `.incomplete` or a “real” parse error.
-            return try parseInvalidBody(buffer: &buffer, tracker: tracker)
+            return try self.parseInvalidBody(buffer: &buffer, tracker: tracker)
         }
+        let length = buffer.consumed - start
+        guard length <= self.bodyStructureMaximumSize else {
+            buffer = beforeBody
+            // `maximum + 1`, not `length`: what the scanner reports when the same body is skipped.
+            throw .bodyStructureSizeExceeded(
+                ExceededMaximumBodyStructureSizeError(
+                    actualCount: self.bodyStructureMaximumSize + 1,
+                    maximumCount: self.bodyStructureMaximumSize
+                )
+            )
+        }
+        guard length <= self.bodyStructureSizeLimit else { return .invalid }
+        return .valid(body)
     }
 
     // body            = "(" (body-type-1part / body-type-mpart) ")"
@@ -80,98 +98,20 @@ extension GrammarParser {
         )
     }
 
-    /// Effectively _skips_ the `body` data.
+    /// Skips a `body` without parsing it, and reports it as `.invalid`.
+    ///
+    /// - Throws: ``ParseFailure/incomplete`` until all of it has arrived, consuming nothing then;
+    ///   ``ParseFailure/bodyStructureSizeExceeded(_:)`` past ``bodyStructureMaximumSize``;
+    ///   ``ParseFailure/mismatch(_:)`` if it is not a balanced body.
     func parseInvalidBody(
         buffer: inout ParseInput,
         tracker: StackTracker
     ) throws(ParseFailure) -> MessageAttribute.BodyStructure {
-        try buffer.composite(tracker: tracker) { buffer, tracker throws(ParseFailure) in
-            // We’re basically just counting `(` vs. `)`, but we need to skip
-            // * quoted strings
-            // * literals
-
-            try buffer.matchFixed("(")
-            var parenthesisCount = 1
-
-            var byteCount = 0
-            let maximumByteCount = 200_000
-
-            enum State {
-                case normal
-                case quoted
-            }
-            var state = State.normal
-
-            while true {
-                guard
-                    byteCount < maximumByteCount
-                else { throw .mismatch("Run-away body structure") }
-                // No progress check needed: `byteCount` grows by at least one per iteration whatever is
-                // consumed, so the guard above bounds the loop.
-                switch state {
-                case .normal:
-                    // Skip anything except for
-                    // 7b `{` -> literal
-                    // 28 `(` / 29 `)` -> count
-                    // 22 `"` -> quoted string
-                    byteCount +=
-                        try buffer.parseZeroOrMoreCharacters(
-                            where: {
-                                $0 != 0x7B && $0 != 0x28 && $0 != 0x29 && $0 != 0x22
-                            }
-                        ).count + 1
-                    let byte = try buffer.readByte()
-                    switch byte {
-                    case 0x7B:
-                        let literalCount: Int
-                        do throws(ParseFailure) {
-                            literalCount = try parseLiteralLength(
-                                buffer: &buffer,
-                                tracker: tracker,
-                                maxLength: max(0, maximumByteCount - byteCount)
-                            )
-                        } catch .mismatch, .literalSizeExceeded {
-                            throw .mismatch("Run-away literal in body structure")
-                        }
-                        // Anything else propagates, e.g. `.incomplete` for a read ending in `{1`.
-                        try buffer.matchFixed("}")
-                        try buffer.matchNewline()
-                        try buffer.skipBytes(length: literalCount)
-                        // Count the literal against the budget, else each literal could use all of it.
-                        byteCount += literalCount
-                    case 0x28:
-                        parenthesisCount += 1
-                    case 0x29:
-                        parenthesisCount -= 1
-                        guard
-                            parenthesisCount > 0
-                        else { return .invalid }
-                    case 0x22:
-                        state = .quoted
-                    default:
-                        throw .mismatch(dynamicHint: "Unexpected byte \(byte) in body structure")
-                    }
-                case .quoted:
-                    // Skip anything except for
-                    // 5c `\` -> escaped
-                    // 22 `"` -> quoted string
-                    byteCount +=
-                        try buffer.parseZeroOrMoreCharacters(
-                            where: {
-                                $0 != 0x5C && $0 != 0x22
-                            }
-                        ).count + 1
-                    let byte = try buffer.readByte()
-                    switch byte {
-                    case 0x5C:
-                        _ = try buffer.readByte()
-                        byteCount += 1
-                    case 0x22:
-                        state = .normal
-                    default:
-                        throw .mismatch(dynamicHint: "Unexpected byte \(byte) inside quoted in body structure")
-                    }
-                }
+        try buffer.composite(tracker: tracker) { buffer, _ throws(ParseFailure) in
+            var scanner = BodyStructureScanner(maximumByteCount: self.bodyStructureMaximumSize)
+            switch try scanner.scan(&buffer) {
+            case .complete: return .invalid
+            case .needsMoreInput: throw .incomplete
             }
         }
     }
