@@ -277,12 +277,14 @@ extension ParserLibrary {
     static func parseUnsignedInteger(
         buffer: inout ParseBuffer,
         tracker: StackTracker,
-        allowLeadingZeros: Bool = false
+        allowLeadingZeros: Bool = false,
+        maximumDigits: Int? = nil
     ) throws -> (number: Int, bytesConsumed: Int) {
         let largeInt = try self.parseUnsignedInt64(
             buffer: &buffer,
             tracker: tracker,
-            allowLeadingZeros: allowLeadingZeros
+            allowLeadingZeros: allowLeadingZeros,
+            maximumDigits: maximumDigits
         )
         guard let int = Int(exactly: largeInt.number) else {
             throw ParserError(hint: "integer too large")
@@ -290,15 +292,24 @@ extension ParserLibrary {
         return (number: int, bytesConsumed: largeInt.bytesConsumed)
     }
 
+    /// - Parameter maximumDigits: If set, throws `ParserError` when the number has more than
+    ///   `maximumDigits` digits, leading zeros included, even if the input ends right after them.
     static func parseUnsignedInt64(
         buffer: inout ParseBuffer,
         tracker: StackTracker,
-        allowLeadingZeros: Bool = false
+        allowLeadingZeros: Bool = false,
+        maximumDigits: Int? = nil
     ) throws -> (number: UInt64, bytesConsumed: Int) {
         return try PL.composite(buffer: &buffer, tracker: tracker) { buffer, tracker in
-            let parsed = try PL.parseOneOrMoreCharacters(buffer: &buffer, tracker: tracker) { char in
-                char >= UInt8(ascii: "0") && char <= UInt8(ascii: "9")
+            let isDigit = { (char: UInt8) in char >= UInt8(ascii: "0") && char <= UInt8(ascii: "9") }
+            if let maximumDigits {
+                // Leading zeros never overflow, so without this check a run of zeros has no end.
+                let digits = buffer.bytes.readableBytesView.prefix(maximumDigits + 1).prefix(while: isDigit)
+                guard digits.count <= maximumDigits else {
+                    throw ParserError(hint: "number has more than \(maximumDigits) digits")
+                }
             }
+            let parsed = try PL.parseOneOrMoreCharacters(buffer: &buffer, tracker: tracker, where: isDigit)
             let string = try ParserLibrary.parseBufferAsUTF8(parsed)
             guard let int = UInt64(string) else {
                 throw ParserError(hint: "\(string) is not a number")

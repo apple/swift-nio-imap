@@ -49,7 +49,7 @@ extension GrammarParser {
                     try PL.parseFixedString("~", buffer: &buffer, tracker: tracker)
                 }.map { () in true } ?? false
             try PL.parseFixedString("{", buffer: &buffer, tracker: tracker)
-            let length = try self.parseNumber(buffer: &buffer, tracker: tracker)
+            let length = try self.parseLiteralLength(buffer: &buffer, tracker: tracker, maxLength: .max)
             _ =
                 try PL.parseOptional(buffer: &buffer, tracker: tracker) { (buffer, tracker) in
                     try PL.parseFixedString("+", buffer: &buffer, tracker: tracker)
@@ -153,7 +153,7 @@ extension GrammarParser {
                 try PL.parseSpaces(buffer: &buffer, tracker: tracker)
             }
             try PL.parseFixedString("TEXT {", buffer: &buffer, tracker: tracker)
-            let length = try self.parseNumber(buffer: &buffer, tracker: tracker)
+            let length = try self.parseLiteralLength(buffer: &buffer, tracker: tracker, maxLength: .max)
             _ =
                 try PL.parseOptional(buffer: &buffer, tracker: tracker) { (buffer, tracker) in
                     try PL.parseFixedString("+", buffer: &buffer, tracker: tracker)

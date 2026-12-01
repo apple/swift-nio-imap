@@ -70,10 +70,12 @@ struct AppendDataTests {
         ),
         ParseFixture.appendData("{0}\r\n", "hello", expected: .success(.init(byteCount: 0))),
         ParseFixture.appendData(
-            "~{\(Int.max)}\r\n",
+            "~{000000000000456}\r\n",
             "hello",
-            expected: .success(.init(byteCount: .max, withoutContentTransferEncoding: true))
+            expected: .success(.init(byteCount: 456, withoutContentTransferEncoding: true))
         ),
+        // More than `IMAPDefaults.literalLengthDigitLimit` (15) digits.
+        ParseFixture.appendData("~{9223372036854775807}\r\n", "hello", expected: .failure),
         ParseFixture.appendData("{123+}\r\n", "hello", expected: .success(.init(byteCount: 123))),
         ParseFixture.appendData(
             "~{456+}\r\n",
@@ -81,11 +83,7 @@ struct AppendDataTests {
             expected: .success(.init(byteCount: 456, withoutContentTransferEncoding: true))
         ),
         ParseFixture.appendData("{0+}\r\n", "hello", expected: .success(.init(byteCount: 0))),
-        ParseFixture.appendData(
-            "~{\(Int.max)+}\r\n",
-            "hello",
-            expected: .success(.init(byteCount: .max, withoutContentTransferEncoding: true))
-        ),
+        ParseFixture.appendData("~{9223372036854775807+}\r\n", "hello", expected: .failure),
         ParseFixture.appendData("{-1}\r\n", "hello", expected: .failureIgnoringBufferModifications),
         ParseFixture.appendData("{\(UInt(Int.max) + 1)}\r\n", "hello", expected: .failureIgnoringBufferModifications),
     ])

@@ -684,7 +684,51 @@ import Testing
         #expect(throws: Never.self) {
             result = try parser.appendAndFrameBuffer(&buffer)
         }
-        #expect(result == [.invalid("A1 LOGIN {999999999999999999999"), .incomplete(2)])
+        // The 16th digit is past `IMAPDefaults.literalLengthDigitLimit`.
+        #expect(result == [.invalid("A1 LOGIN {9999999999999999"), .incomplete(2)])
+    }
+
+    // A literal size may have at most 15 digits, leading zeros included. Leading zeros never
+    // overflow, so the limit counts digits, not value. The parser throws `LiteralSizeParsingError`
+    // on the 16th digit, even when no more bytes have arrived yet, and reports the bytes it read
+    // so far as an `.invalid` frame. A 15-digit size is still framed like any other literal.
+    @Test(
+        "literal size digit limit",
+        arguments: [
+            (
+                "A1 LOGIN {0000000000000005}\r\nhello\r\n",
+                [.invalid("A1 LOGIN {0000000000000005"), .complete("}\r\n"), .complete("hello\r\n")]
+            ),
+            (
+                "A1 LOGIN {0000000000000005+}\r\nhello\r\n",
+                [.invalid("A1 LOGIN {0000000000000005"), .complete("+}\r\n"), .complete("hello\r\n")]
+            ),
+            (
+                "A1 LOGIN {0000000000000005-}\r\nhello\r\n",
+                [.invalid("A1 LOGIN {0000000000000005"), .complete("-}\r\n"), .complete("hello\r\n")]
+            ),
+            (
+                "A1 LOGIN {0000000000000000",
+                [.invalid("A1 LOGIN {0000000000000000")]
+            ),
+            (
+                "A1 LOGIN {000000000000003}\r\nhey\r\n",
+                [
+                    .complete("A1 LOGIN {000000000000003}\r\n"),
+                    .insideLiteral("hey", remainingBytes: 0),
+                    .complete("\r\n"),
+                ]
+            ),
+        ] as [(String, [FramingResult])]
+    )
+    func literalSizeDigitLimit(input: String, expected: [FramingResult]) {
+        var parser = self.parser
+        var buffer = ByteBuffer(string: input)
+        var result: [FramingResult]?
+        #expect(throws: Never.self) {
+            result = try parser.appendAndFrameBuffer(&buffer)
+        }
+        #expect(result == expected)
     }
 
     @Test("parsing literal minus")

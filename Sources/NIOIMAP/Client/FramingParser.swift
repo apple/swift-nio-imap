@@ -13,7 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 import NIO
-import NIOIMAPCore
+@_spi(NIOIMAPInternal) import NIOIMAPCore
 
 private let LITERAL_HEADER_START = UInt8(ascii: "{")
 private let ESCAPE = UInt8(ascii: "\\")
@@ -51,10 +51,6 @@ public struct LiteralSizeParsingError: Error, Hashable {
 extension FixedWidthInteger {
     init?(buffer: ByteBuffer) {
         self.init(String(buffer: buffer))
-    }
-
-    static var maximumAllowedCharacters: Int {
-        Int(floor(log10(Float64(Self.max)))) + 1
     }
 }
 
@@ -544,7 +540,7 @@ extension FramingParser {
             switch byte {
             case DIGIT_0...DIGIT_9:
                 sizeBuffer.writeInteger(byte)
-                guard sizeBuffer.readableBytes <= UInt64.maximumAllowedCharacters else {
+                guard sizeBuffer.readableBytes <= IMAPDefaults.literalLengthDigitLimit else {
                     throw LiteralSizeParsingError(buffer: sizeBuffer)
                 }
             case LITERAL_PLUS, LITERAL_MINUS:

@@ -1612,7 +1612,12 @@ extension GrammarParser {
     /// Parses *only* the literal size from the header, and ensures that the parsed size
     /// is within the allowed limit.
     func parseLiteralLength(buffer: inout ParseBuffer, tracker: StackTracker, maxLength: Int) throws -> Int {
-        let length = try self.parseNumber(buffer: &buffer, tracker: tracker)
+        let (length, _) = try PL.parseUnsignedInteger(
+            buffer: &buffer,
+            tracker: tracker,
+            allowLeadingZeros: true,
+            maximumDigits: IMAPDefaults.literalLengthDigitLimit
+        )
         guard length <= maxLength else {
             throw ExceededLiteralSizeLimitError(
                 actualCount: length,

@@ -45,5 +45,12 @@ public struct IMAPDefaults: Sendable {
     /// `BODY` fetch responses.
     public static let bodySizeLimit: Int = .max
 
+    /// The maximum number of digits in a literal length (the `n` in `{n}`, `{n+}`, `{n-}` and
+    /// `~{n}`), leading zeros included.
+    ///
+    /// Leading zeros don't add to the value, so a limit on the value alone doesn't bound how many
+    /// digits are scanned. `FramingParser` and the grammar parser share this limit.
+    @_spi(NIOIMAPInternal) public static let literalLengthDigitLimit: Int = 15
+
     private init() {}
 }
