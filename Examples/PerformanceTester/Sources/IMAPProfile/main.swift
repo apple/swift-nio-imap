@@ -123,5 +123,6 @@ let iterations = arguments.dropFirst().first.flatMap(Int.init) ?? 1
 
 let start = DispatchTime.now()
 scenario(iterations)
-let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
-print("\(name): \(iterations) iteration(s) in \(String(format: "%.1f", elapsed)) ms")
+// Integer math instead of `String(format:)`, which needs Foundation (absent on Linux).
+let elapsedTenthsOfMS = (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 100_000
+print("\(name): \(iterations) iteration(s) in \(elapsedTenthsOfMS / 10).\(elapsedTenthsOfMS % 10) ms")
