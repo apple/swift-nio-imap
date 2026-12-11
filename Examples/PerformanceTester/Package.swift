@@ -13,37 +13,48 @@ import PackageDescription
 // backend are meaningless on the other. Requiring 6.3 keeps a single backend and no system
 // dependency.
 
+// Library under test: this tree by default. `IMAP_BASELINE_PATH=<pre-migration checkout>` measures
+// that checkout instead and defines `IMAP_LEGACY_BUFFERS` to compile the matching driver half. Case
+// names are the same on both sides, so `benchmark baseline compare` pairs them.
+let baselinePath = Context.environment["IMAP_BASELINE_PATH"]
+let libraryPath = baselinePath ?? "../.."
+
+// Corpora, as wire bytes and wire text. Portable across both library versions on purpose: it names
+// no type the migration changed, so the two configurations are fed byte-identical input.
+let targets: [Target] = [
+    .target(
+        name: "IMAPCorpus",
+        dependencies: [
+            .product(name: "NIO", package: "swift-nio")
+        ]
+    ),
+    // The before/after comparison for a client whose transport is `DispatchData` throughout. Its
+    // drivers exist twice, selected by `IMAP_LEGACY_BUFFERS`.
+    .executableTarget(
+        name: "IMAPDispatchClient",
+        dependencies: [
+            "IMAPCorpus",
+            .product(name: "NIOIMAP", package: "swift-nio-imap"),
+            .product(name: "NIO", package: "swift-nio"),
+            .product(name: "Benchmark", package: "benchmark"),
+        ],
+        path: "Benchmarks/IMAPDispatchClient",
+        swiftSettings: baselinePath != nil ? [.define("IMAP_LEGACY_BUFFERS")] : [],
+        plugins: [
+            .plugin(name: "BenchmarkPlugin", package: "benchmark")
+        ]
+    ),
+]
+
 let package = Package(
     name: "imap-performance-tester-example",
     platforms: [
-        .macOS(.v15)
+        .macOS(.v26)
     ],
     dependencies: [
-        .package(name: "swift-nio-imap", path: "../.."),
+        .package(name: "swift-nio-imap", path: libraryPath),
         .package(url: "https://github.com/apple/swift-nio", from: "2.64.0"),
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
     ],
-    targets: [
-        // Corpora, as wire bytes and wire text.
-        .target(
-            name: "IMAPCorpus",
-            dependencies: [
-                .product(name: "NIO", package: "swift-nio")
-            ]
-        ),
-        // A client whose transport is `DispatchData` throughout.
-        .executableTarget(
-            name: "IMAPDispatchClient",
-            dependencies: [
-                "IMAPCorpus",
-                .product(name: "NIOIMAP", package: "swift-nio-imap"),
-                .product(name: "NIO", package: "swift-nio"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/IMAPDispatchClient",
-            plugins: [
-                .plugin(name: "BenchmarkPlugin", package: "benchmark")
-            ]
-        ),
-    ]
+    targets: targets
 )
