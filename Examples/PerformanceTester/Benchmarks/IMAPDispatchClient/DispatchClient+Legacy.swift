@@ -23,7 +23,7 @@ import NIOIMAP
 
 // The "before" half: the same client, written against the library as it was on `main`, where the
 // parser reads a `ByteBuffer` and the encoder writes one. This file is compiled only when
-// `IMAP_IMPL=main` points the package's path dependency at a worktree of that library.
+// `IMAP_BASELINE_PATH` points the package's path dependency at a checkout of that library.
 //
 // It is the *best* client that API allows, not a transcription of `ByteToMessageDecoder`. Three
 // choices make it so, and each one costs this side less than the obvious alternative:

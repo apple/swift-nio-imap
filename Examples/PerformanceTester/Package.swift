@@ -13,18 +13,11 @@ import PackageDescription
 // backend are meaningless on the other. Requiring 6.3 keeps a single backend and no system
 // dependency.
 
-// Which checkout of the library the benchmarks measure.
-//
-// The default is this working tree. Setting `IMAP_IMPL=main` points the path dependency at a worktree
-// of the pre-migration library instead and defines `IMAP_LEGACY_BUFFERS`, which selects the
-// `ByteBuffer`-based half of the `IMAPDispatchClient` drivers. That is how one set of benchmark cases
-// produces before-and-after numbers for the same client: same case names, same corpora, two
-// libraries.
-let legacyImplementation = Context.environment["IMAP_IMPL"] == "main"
-let libraryPath =
-    legacyImplementation
-    ? (Context.environment["IMAP_MAIN_PATH"] ?? "../../.worktrees/pre-migration")
-    : "../.."
+// Library under test: this tree by default. `IMAP_BASELINE_PATH=<pre-migration checkout>` measures
+// that checkout instead and defines `IMAP_LEGACY_BUFFERS` to compile the matching driver half. Case
+// names are the same on both sides, so `benchmark baseline compare` pairs them.
+let baselinePath = Context.environment["IMAP_BASELINE_PATH"]
+let libraryPath = baselinePath ?? "../.."
 
 // Corpora, as wire bytes and wire text. Portable across both library versions on purpose: it names
 // no type the migration changed, so the two configurations are fed byte-identical input.
@@ -46,7 +39,7 @@ let targets: [Target] = [
             .product(name: "Benchmark", package: "benchmark"),
         ],
         path: "Benchmarks/IMAPDispatchClient",
-        swiftSettings: legacyImplementation ? [.define("IMAP_LEGACY_BUFFERS")] : [],
+        swiftSettings: baselinePath != nil ? [.define("IMAP_LEGACY_BUFFERS")] : [],
         plugins: [
             .plugin(name: "BenchmarkPlugin", package: "benchmark")
         ]

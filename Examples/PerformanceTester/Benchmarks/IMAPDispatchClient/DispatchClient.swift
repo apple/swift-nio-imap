@@ -21,7 +21,7 @@ import NIOIMAP
 ///
 /// This is the before-and-after measurement for the buffer migration as a `DispatchIO` or
 /// Network.framework caller experiences it. The same cases run against two libraries — this working
-/// tree, and a worktree of the pre-migration library, pinned by commit — selected by `IMAP_IMPL` in
+/// tree, and a checkout of the pre-migration library — selected by `IMAP_BASELINE_PATH` in
 /// `Package.swift`, which also defines `IMAP_LEGACY_BUFFERS` to pick the matching half of this driver:
 ///
 /// | | before (`DispatchClient+Legacy.swift`) | after (`DispatchClient+Current.swift`) |

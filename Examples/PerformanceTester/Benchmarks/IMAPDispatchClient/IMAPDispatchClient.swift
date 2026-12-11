@@ -24,9 +24,9 @@ import NIOIMAP
 //
 // Every case here runs twice, against two libraries, from one set of case names:
 //
-//     IMAP_IMPL=main swift package … benchmark baseline update main   --filter 'dispatch-client.*'
-//                    swift package … benchmark baseline update branch --filter 'dispatch-client.*'
-//                    swift package … benchmark baseline compare main branch --filter 'dispatch-client.*'
+//     IMAP_BASELINE_PATH=<pre-migration checkout> swift package … benchmark baseline update main   --filter 'dispatch-client.*'
+//                                                 swift package … benchmark baseline update branch --filter 'dispatch-client.*'
+//                                                 swift package … benchmark baseline compare main branch --filter 'dispatch-client.*'
 //
 // See `DispatchClient.swift` for what each side
 // does and for the two caveats that bound the result — chiefly that the `main` side is the best client
