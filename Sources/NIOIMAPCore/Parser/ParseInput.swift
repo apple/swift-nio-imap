@@ -579,12 +579,22 @@ extension ParseInput {
     /// `Span` with no optional to unwrap and no fallback path for a string that turns out not to be
     /// contiguous, which is what `withContiguousStorageIfAvailable` needs and what makes the same
     /// comparison in the encoder longer than this one.
+    ///
+    /// watchOS marks `utf8Span` unavailable regardless of version (inline small strings on `arm64_32`
+    /// can't be lent out as a `Span`), so there the needle's `UTF8View` is walked instead.
     private static func bytesMatch(_ buffer: UnsafeBufferPointer<UInt8>, needle: String, mask: UInt8) -> Bool {
+        #if os(watchOS)
+        for (index, expected) in needle.utf8.enumerated() where buffer[index] & mask != expected & mask {
+            return false
+        }
+        return true
+        #else
         let expected = needle.utf8Span.span
         for index in 0..<expected.count where buffer[index] & mask != expected[index] & mask {
             return false
         }
         return true
+        #endif
     }
 
     /// Consumes a line ending, and records which kind it was in ``terminatingNewline``.
