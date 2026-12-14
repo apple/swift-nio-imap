@@ -104,6 +104,31 @@ extension ParseInputTests {
         }
     }
 
+    // Results are appended in batches of 64: a list that fills a batch exactly, or spills into the next,
+    // must lose, duplicate and reorder nothing.
+    @Test("number lists spanning append batches", arguments: [1, 63, 64, 65, 127, 128, 129, 1_000])
+    func numberListsSpanningBatches(_ count: Int) {
+        // Alternating 1 and 9 digits, so both the byte-by-byte and the 8-bytes-at-a-time paths run.
+        let values = (0..<count).map { UInt32($0 % 2 == 0 ? $0 + 1 : 100_000_000 + $0) }
+        let spaced = values.map { " \($0)" }.joined() + "\r\n"
+        ParseInputHarness.withSpan(spaced) { buffer in
+            var numbers: [UInt32] = []
+            let appended = buffer.parseSpaceSeparatedNZNumbers(appendingTo: &numbers) { $0 }
+            #expect(numbers == values)
+            #expect(appended == count)
+            #expect(buffer.consumed == spaced.utf8.count - 2)
+        }
+
+        let commaSeparated = values.map { ",\($0):\($0 + 1)" }.joined() + "\r\n"
+        ParseInputHarness.withSpan(commaSeparated) { buffer in
+            var ranges: [ClosedRange<UInt32>] = []
+            let appended = buffer.parseCommaSeparatedNZRanges(appendingTo: &ranges) { $0 }
+            #expect(ranges == values.map { $0...($0 + 1) })
+            #expect(appended == count)
+            #expect(buffer.consumed == commaSeparated.utf8.count - 2)
+        }
+    }
+
     // The cases above are short, so they take the byte-by-byte path. Longer random inputs take the
     // 8-bytes-at-a-time path too, and both must match a plain reference: long numbers, leading zeros,
     // overflow, junk, and numbers ending anywhere relative to the 16-byte window.
@@ -116,7 +141,8 @@ extension ParseInputTests {
             return Int(truncatingIfNeeded: state >> 33) % bound
         }
         let separators = Array(" ,:".utf8)
-        let junk = Array("x\r(*".utf8)
+        // Includes the bytes either side of the digits (`/`, `;`) and non-ASCII ones, which a String would rewrite.
+        let junk: [UInt8] = Array("x\r(*/;".utf8) + [0x80, 0xFF]
 
         for _ in 0..<20_000 {
             var bytes: [UInt8] = []
@@ -130,21 +156,21 @@ extension ParseInputTests {
                 if next(10) == 0 { bytes.append(junk[next(junk.count)]) }
             }
             if next(2) == 0 { bytes += Array("\r\n".utf8) }
-            let input = String(decoding: bytes, as: UTF8.self)
+            let input = bytes
 
             ParseInputHarness.withSpan(input) { buffer in
                 var numbers: [UInt32] = []
                 buffer.parseSpaceSeparatedNZNumbers(appendingTo: &numbers) { $0 }
                 let expected = Self.referenceNumbers(bytes)
-                #expect(numbers == expected.values, "\(input.debugDescription)")
-                #expect(buffer.consumed == expected.consumed, "\(input.debugDescription)")
+                #expect(numbers == expected.values, "\(bytes)")
+                #expect(buffer.consumed == expected.consumed, "\(bytes)")
             }
             ParseInputHarness.withSpan(input) { buffer in
                 var ranges: [ClosedRange<UInt32>] = []
                 buffer.parseCommaSeparatedNZRanges(appendingTo: &ranges) { $0 }
                 let expected = Self.referenceRanges(bytes)
-                #expect(ranges == expected.values, "\(input.debugDescription)")
-                #expect(buffer.consumed == expected.consumed, "\(input.debugDescription)")
+                #expect(ranges == expected.values, "\(bytes)")
+                #expect(buffer.consumed == expected.consumed, "\(bytes)")
             }
         }
     }

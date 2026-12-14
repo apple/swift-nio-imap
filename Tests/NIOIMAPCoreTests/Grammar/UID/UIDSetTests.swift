@@ -73,6 +73,29 @@ struct UIDSetTests {
         #expect(set.debugDescription == expected)
     }
 
+    // Sorted ranges that merge, then one out of order: the in-place merge has already overwritten the
+    // head of the array when it gives up, and the fallback must still see every range.
+    @Test("init from ranges: out-of-order range after merged ones")
+    func initFromRangesOutOfOrderAfterMerge() {
+        let set = MessageIdentifierSet([1...3, 2...6, 4...4, 20...21, 8...9, 30...30].map { MessageIdentifierRange<UID>($0) })
+        #expect(set.debugDescription == "1:6,8:9,20:21,30")
+    }
+
+    // The fuzz test below stays under 13 ranges; this is the shape of a real ESEARCH result.
+    @Test("init from thousands of ranges matches inserting each range")
+    func initFromManyRanges() {
+        let ranges = (0..<5_000).map { index -> ClosedRange<UID> in
+            let lower = UInt32(index * 4 + 1)
+            return UID(rawValue: lower)...UID(rawValue: lower + UInt32(index % 3))
+        }
+        var expected = RangeSet<MessageIdentificationShiftWrapper>()
+        for range in ranges {
+            expected.insert(contentsOf: Range(MessageIdentifierRange(range)))
+        }
+        #expect(MessageIdentifierSet(ranges.map { MessageIdentifierRange($0) })._ranges == expected)
+        #expect(MessageIdentifierSet(ranges.reversed().map { MessageIdentifierRange($0) })._ranges == expected)
+    }
+
     // `init(_ ranges:)` has a fast path for sorted input and a fallback for the rest. Random small
     // inputs — sorted and not, overlapping, adjacent, duplicated — must match one `insert` per range.
     @Test("init from ranges matches inserting each range")

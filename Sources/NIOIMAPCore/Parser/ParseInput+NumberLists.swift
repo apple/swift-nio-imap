@@ -89,6 +89,7 @@ extension ParseInput {
                     while let (first, firstEnd) = Self.nzNumber(in: bytes, after: UInt8(ascii: ","), at: consumed) {
                         var end = firstEnd
                         var range = first...first
+                        // In bounds: `nzNumber` only returns a number whose terminator is visible.
                         if bytes[firstEnd] == UInt8(ascii: ":") {
                             guard
                                 let (second, secondEnd) = Self.nzNumber(
