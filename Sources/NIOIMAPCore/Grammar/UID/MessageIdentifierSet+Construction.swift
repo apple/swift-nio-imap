@@ -12,7 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-// Building a `RangeSet` from many ranges, e.g. an ESEARCH `ALL 3,7:9,12,…` with thousands of elements.
+// Building a `RangeSet` from many ranges, for example, an ESEARCH `ALL 3,7:9,12,…` with thousands of elements.
 //
 // `RangeSet` is not inlinable, so its public initializers run unspecialized in the stdlib.
 // `RangeSet(_: some Sequence)` sorts, and each element read in that sort mallocs: two mallocs per range.

@@ -39,7 +39,7 @@ private struct Element {
 
     static let last = Element(text: "*", range: UInt32.max...UInt32.max)
 
-    /// Alternates `n` and `n:n+1`, ascending with gaps, e.g. `3,6:7,9,12:13`.
+    /// Alternates `n` and `n:n+1`, ascending with gaps, for example, `3,6:7,9,12:13`.
     static func ascending(count: Int) -> [Element] {
         (0..<count).map { index in
             let base = UInt32(index * 3 + 3)
@@ -151,7 +151,7 @@ struct SearchFastPathTests {
         )
     }
 
-    /// - Parameter terminator: What is left once parsing stops, e.g. ` 0\r\n` for `SEARCH 1 2 0\r\n`.
+    /// - Parameter terminator: What is left once parsing stops, for example, ` 0\r\n` for `SEARCH 1 2 0\r\n`.
     private static func fixture(
         _ input: String,
         terminator: String = "\r\n",

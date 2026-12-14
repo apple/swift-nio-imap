@@ -12,7 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-// Fast paths for long lists of numbers, i.e. large `SEARCH` and `ESEARCH` results.
+// Fast paths for long lists of numbers: large `SEARCH` and `ESEARCH` results.
 //
 // They read straight out of the current chunk, with no allocation and no combinator per number, and
 // accept only the well-formed shape. On anything else they stop *before* the element they could not
@@ -38,7 +38,7 @@ private let batchCapacity = 64
 extension ParseInput {
     /// Consumes as many `SP nz-number` elements as the current chunk holds, appending each to `output`.
     ///
-    /// Reads e.g. `" 2 10 300"`. Stops before the first element that is not exactly one space followed
+    /// Reads, for example, `" 2 10 300"`. Stops before the first element that is not exactly one space followed
     /// by a number with no leading zero that fits in a `UInt32` and ends inside the chunk.
     ///
     /// - Returns: How many elements it consumed.
@@ -70,9 +70,9 @@ extension ParseInput {
     /// Consumes as many `"," nz-number [":" nz-number]` elements as the current chunk holds, appending
     /// each to `output`.
     ///
-    /// Reads the tail of a sequence set, e.g. `",5,7:9,20:12"`, as `5...5`, `7...9`, `12...20`: a range
+    /// Reads the tail of a sequence set, for example `",5,7:9,20:12"`, as `5...5`, `7...9`, `12...20`: a range
     /// is ordered, as the generic grammar does. Stops before the first element it cannot read whole,
-    /// e.g. one containing `*`.
+    /// for example one containing `*`.
     ///
     /// - Returns: How many elements it consumed.
     @_lifetime(self: copy self)
@@ -114,7 +114,7 @@ extension ParseInput {
         return elements
     }
 
-    /// Reads `separator nz-number` at `start`, e.g. `" 300"`.
+    /// Reads `separator nz-number` at `start`, for example, `" 300"`.
     ///
     /// - Returns: The number and the index just past it, or `nil` if `bytes` does not hold exactly that
     ///   shape followed by a non-digit.

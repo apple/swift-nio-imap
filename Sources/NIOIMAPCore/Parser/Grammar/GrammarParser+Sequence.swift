@@ -127,7 +127,7 @@ extension GrammarParser {
         }
 
         let first = try parseMessageIdentifierSet_element(buffer: &buffer, tracker: tracker)
-        // A single element (e.g. `UID FETCH 5`) needs no array. With nothing visible after it, fall
+        // A single element (for example, `UID FETCH 5`) needs no array. With nothing visible after it, fall
         // through: the loop below reports the input as incomplete.
         if let next = buffer.peek(at: 0), next != UInt8(ascii: ",") {
             return MessageIdentifierSetNonEmpty(range: first)

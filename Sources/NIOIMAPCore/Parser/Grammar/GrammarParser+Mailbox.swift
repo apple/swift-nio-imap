@@ -37,7 +37,7 @@ private let searchBytesPerUIDEstimate = 7
 private let searchReservedUIDLimit = 2_000
 
 /// Lines shorter than this are not reserved for. The fast path appends up to 64 UIDs at once, which
-/// sizes the array exactly; a low guess would only add a reallocation (e.g. 32 5-digit UIDs: 27).
+/// sizes the array exactly; a low guess would only add a reallocation (for example, 32 5-digit UIDs: 27).
 private let searchReservationThreshold = 512
 
 extension GrammarParser {

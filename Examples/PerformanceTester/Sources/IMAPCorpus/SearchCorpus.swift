@@ -43,7 +43,7 @@ public enum SearchCorpus {
         /// 100000000…999999999: a server whose UIDs encode more than a counter.
         case nine = 9
 
-        /// The smallest UID with this many digits, i.e. where the corpus starts.
+        /// The smallest UID with this many digits: where the corpus starts.
         var firstValue: UInt32 {
             var value: UInt32 = 1
             for _ in 1..<rawValue { value *= 10 }
@@ -116,11 +116,11 @@ public enum SearchCorpus {
     static func resultLine(kind: Kind, elements: [ClosedRange<UInt32>]) -> String {
         switch kind {
         case .search:
-            // e.g. `* SEARCH 10002 10005\r\n`
+            // For example: `* SEARCH 10002 10005\r\n`
             let numbers = elements.map { String($0.lowerBound) }
             return "* SEARCH \(numbers.joined(separator: " "))\r\n"
         case .esearch:
-            // e.g. `* ESEARCH (TAG "A1") UID ALL 10002,10005:10014\r\n`
+            // For example: `* ESEARCH (TAG "A1") UID ALL 10002,10005:10014\r\n`
             let items = elements.map { range in
                 range.lowerBound == range.upperBound
                     ? String(range.lowerBound)

@@ -435,7 +435,7 @@ extension ParseInput {
 
     /// Throws ``ParseFailure/incomplete`` unless a line ending (CR or LF) is among the visible bytes.
     ///
-    /// Guards a response line that cannot finish parsing before its ending arrives, e.g.
+    /// Guards a response line that cannot finish parsing before its ending arrives, for example
     /// `* SEARCH 2 5 9\r\n`. Without it, a line spread over many reads is re-parsed from its start on
     /// every read, which is quadratic in its length. `memchr` makes the check cheap.
     ///
