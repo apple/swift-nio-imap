@@ -545,7 +545,7 @@ lower p50 each side), the sweep goes from 26.4 → 3.99 ms to 20.6 → 3.27 ms a
 
 | Case | wall clock | mallocs | malloc bytes | retains |
 | --- | --- | --- | --- | --- |
-| `parse.session` | 368 µs → 83.5 µs | 8,107 → 1,015 | 471 K → 52.9 K | 6,502 → 2,079 |
+| `parse.session` | 368 µs → 83.5 µs | 8,107 → 1,011 | 471 K → 52.8 K | 6,502 → 2,077 |
 | `parse.sweep.1000.read-1448` | 25.9 ms → 3.94 ms | 583 K → 40.8 K | 32.5 M → 1.88 M | 527 K → 73.9 K |
 | `parse.bodystructure.200.read-1448` | 31.2 ms → 6.43 ms | 617 K → 56.2 K | 33.4 M → 3.14 M | 741 K → 114 K |
 | `parse.literal-1MB.read-1448` | 281 µs → 243 µs | 4,647 → 2,937 | 1.81 M → 223 K | 4,647 → 4,394 |
