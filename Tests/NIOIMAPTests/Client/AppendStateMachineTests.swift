@@ -24,9 +24,9 @@ import Testing
     }
 
     @Test("normal workflow")
-    mutating func normalWorkflow() {
+    mutating func normalWorkflow() throws {
         // append a message
-        self.stateMachine.sendCommand(
+        try self.stateMachine.sendCommand(
             .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 10))))
         )
         #expect(self.stateMachine.isWaitingForContinuationRequest)
@@ -34,16 +34,16 @@ import Testing
         #expect(throws: Never.self) { try self.stateMachine.receiveContinuationRequest(.data("req")) }
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.messageBytes("12345")))
+        try self.stateMachine.sendCommand(.append(.messageBytes("12345")))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.messageBytes("67890")))
+        try self.stateMachine.sendCommand(.append(.messageBytes("67890")))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.endMessage))
+        try self.stateMachine.sendCommand(.append(.endMessage))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.finish))
+        try self.stateMachine.sendCommand(.append(.finish))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
         var result: ClientStateMachine.Append.ReceiveResponseResult?
@@ -56,9 +56,9 @@ import Testing
     }
 
     @Test("normal workflow catenate")
-    mutating func normalWorkflowCatenate() {
+    mutating func normalWorkflowCatenate() throws {
         // append a message
-        self.stateMachine.sendCommand(
+        try self.stateMachine.sendCommand(
             .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 10))))
         )
         #expect(self.stateMachine.isWaitingForContinuationRequest)
@@ -67,47 +67,47 @@ import Testing
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
         // "Normal"
-        self.stateMachine.sendCommand(.append(.messageBytes("12345")))
+        try self.stateMachine.sendCommand(.append(.messageBytes("12345")))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.messageBytes("67890")))
+        try self.stateMachine.sendCommand(.append(.messageBytes("67890")))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.endMessage))
+        try self.stateMachine.sendCommand(.append(.endMessage))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
         // Catenate
-        self.stateMachine.sendCommand(.append(.beginCatenate(options: .init())))
+        try self.stateMachine.sendCommand(.append(.beginCatenate(options: .init())))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.catenateURL("url1")))
+        try self.stateMachine.sendCommand(.append(.catenateURL("url1")))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.catenateURL("url2")))
+        try self.stateMachine.sendCommand(.append(.catenateURL("url2")))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.catenateURL("url3")))
+        try self.stateMachine.sendCommand(.append(.catenateURL("url3")))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.catenateData(.begin(size: 10))))
+        try self.stateMachine.sendCommand(.append(.catenateData(.begin(size: 10))))
         #expect(self.stateMachine.isWaitingForContinuationRequest)
 
         #expect(throws: Never.self) { try self.stateMachine.receiveContinuationRequest(.data("req")) }
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.catenateData(.bytes("12345"))))
+        try self.stateMachine.sendCommand(.append(.catenateData(.bytes("12345"))))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.catenateData(.bytes("67890"))))
+        try self.stateMachine.sendCommand(.append(.catenateData(.bytes("67890"))))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.catenateData(.end)))
+        try self.stateMachine.sendCommand(.append(.catenateData(.end)))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.endCatenate))
+        try self.stateMachine.sendCommand(.append(.endCatenate))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        self.stateMachine.sendCommand(.append(.finish))
+        try self.stateMachine.sendCommand(.append(.finish))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
         var result: ClientStateMachine.Append.ReceiveResponseResult?
@@ -122,7 +122,7 @@ import Testing
     @Test("receiving untagged while waiting for continuation request")
     mutating func receivingUntaggedWhileWaitingForContinuationRequest() throws {
         // append a message
-        self.stateMachine.sendCommand(
+        try self.stateMachine.sendCommand(
             .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 10))))
         )
         #expect(self.stateMachine.isWaitingForContinuationRequest)

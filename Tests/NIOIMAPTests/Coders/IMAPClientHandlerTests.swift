@@ -637,6 +637,69 @@ struct IMAPClientHandlerTests {
         }
     }
 
+    @Test(
+        "parts out of context fail the write, not the process",
+        arguments: [
+            CommandStreamPart.continuationResponse("r1"),
+            .idleDone,
+        ]
+    )
+    func outOfContextPartFailsWrite(part: CommandStreamPart) {
+        var helper = Helper()
+
+        let result = helper.writeOutbound(part, wait: false)
+        #expect(throws: InvalidCommandForState.self) { try helper.channel.throwIfErrorCaught() }
+        guard case .failure(let error) = helper.outcome(of: result) else {
+            Issue.record("Expected the write to fail")
+            return
+        }
+        #expect(error is InvalidCommandForState)
+
+        // The connection stays usable.
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)))
+        helper.expectOutboundString("A1 NOOP\r\n")
+        helper.check()
+    }
+
+    @Test("IDLE pipelined behind a running command fails the write, not the process")
+    func pipelinedIdleFailsWrite() {
+        var helper = Helper()
+
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)))
+        helper.expectOutboundString("A1 NOOP\r\n")
+        let result = helper.writeOutbound(.tagged(.init(tag: "A2", command: .idleStart)), wait: false)
+        #expect(throws: InvalidCommandForState.self) { try helper.channel.throwIfErrorCaught() }
+        guard case .failure(let error) = helper.outcome(of: result) else {
+            Issue.record("Expected the write to fail")
+            return
+        }
+        #expect(error is InvalidCommandForState)
+
+        // The rejected tag is free again.
+        helper.writeInbound("A1 OK ok\r\n")
+        helper.expectInbound(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "ok")))))
+        helper.writeOutbound(.tagged(.init(tag: "A2", command: .idleStart)), wait: false)
+        helper.expectOutboundString("A2 IDLE\r\n")
+        helper.check()
+    }
+
+    @Test("an authentication response before the next challenge fails the write, not the process")
+    func earlyAuthenticationResponseFailsWrite() {
+        var helper = Helper()
+
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .authenticate(mechanism: .init("PLAIN")!, initialResponse: nil))))
+        helper.expectOutboundString("A1 AUTHENTICATE PLAIN\r\n")
+        helper.writeInbound("+ \r\n")
+        helper.writeOutbound(.continuationResponse("r1"))
+        _ = try? helper.channel.readOutbound(as: ByteBuffer.self)
+        let result = helper.writeOutbound(.continuationResponse("r2"), wait: false)
+        #expect(throws: InvalidCommandForState.self) { try helper.channel.throwIfErrorCaught() }
+        guard case .failure = helper.outcome(of: result) else {
+            Issue.record("Expected the write to fail")
+            return
+        }
+    }
+
     @Test("DONE written before the IDLE confirmation is held until it arrives")
     func doneBeforeConfirmationIsHeld() {
         var helper = Helper()

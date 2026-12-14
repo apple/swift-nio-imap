@@ -125,29 +125,31 @@ extension ClientStateMachine {
             }
         }
 
-        /// - returns: `true` if a continuation is required after this command is sent, otherwise `false`.
-        mutating func sendCommand(_ command: CommandStreamPart) {
+        /// Advances the state for a sent part.
+        ///
+        /// - Throws: ``InvalidCommandForState`` if the part isn't legal in the current state.
+        mutating func sendCommand(_ command: CommandStreamPart) throws {
             // we only care about append commands, obviously
             let appendCommand: AppendCommand
             switch command {
             case .idleDone, .tagged, .continuationResponse:
-                preconditionFailure("Invalid command for state: \(self.state)")
+                throw InvalidCommandForState(command)
             case .append(let _appendCommand):
                 appendCommand = _appendCommand
             }
 
             switch self.state {
-            case .waitingForTaggedResponse, .waitingForAppendContinuationRequest,
-                .waitingForCatenateContinuationRequest, .finished:
-                preconditionFailure("Invalid state: \(self.state)")
+            case .waitingForAppendContinuationRequest, .waitingForCatenateContinuationRequest,
+                .waitingForTaggedResponse, .finished:
+                throw InvalidCommandForState(command)
             case .started:
-                self.sendCommand_startedState(appendCommand)
+                try self.sendCommand_startedState(appendCommand)
             case .sendingMessageBytes:
-                self.sendCommand_sendingMessageBytesState(appendCommand)
+                try self.sendCommand_sendingMessageBytesState(appendCommand)
             case .catenating:
-                return self.sendCommand_catenatingState(appendCommand)
+                try self.sendCommand_catenatingState(appendCommand)
             case .sendingCatenateBytes:
-                self.sendCommand_sendingCatenateBytesState(appendCommand)
+                try self.sendCommand_sendingCatenateBytesState(appendCommand)
             }
         }
     }
@@ -156,10 +158,10 @@ extension ClientStateMachine {
 // MARK: - Send
 
 extension ClientStateMachine.Append {
-    private mutating func sendCommand_startedState(_ command: AppendCommand) {
+    private mutating func sendCommand_startedState(_ command: AppendCommand) throws {
         switch command {
         case .start, .messageBytes, .endMessage, .catenateURL, .catenateData, .endCatenate:
-            preconditionFailure("Invalid command for state: \(self.state)")
+            throw InvalidCommandForState(.append(command))
         case .beginMessage:
             self.state = .waitingForAppendContinuationRequest
         case .beginCatenate:
@@ -168,16 +170,16 @@ extension ClientStateMachine.Append {
             guard
                 self.state == .started(canFinish: true)
             else {
-                preconditionFailure("Invalid command for state: \(self.state)")
+                throw InvalidCommandForState(.append(command))
             }
             self.state = .waitingForTaggedResponse
         }
     }
 
-    private mutating func sendCommand_sendingMessageBytesState(_ command: AppendCommand) {
+    private mutating func sendCommand_sendingMessageBytesState(_ command: AppendCommand) throws {
         switch command {
         case .start, .beginMessage, .beginCatenate, .catenateURL, .catenateData, .endCatenate, .finish:
-            preconditionFailure("Invalid command for state: \(self.state)")
+            throw InvalidCommandForState(.append(command))
         case .endMessage:
             self.state = .started(canFinish: true)
         case .messageBytes:
@@ -185,11 +187,11 @@ extension ClientStateMachine.Append {
         }
     }
 
-    private mutating func sendCommand_catenatingState(_ command: AppendCommand) {
+    private mutating func sendCommand_catenatingState(_ command: AppendCommand) throws {
         switch command {
         case .start, .beginMessage, .beginCatenate, .messageBytes, .endMessage, .finish, .catenateData(.bytes),
             .catenateData(.end):
-            preconditionFailure("Invalid command for state: \(self.state)")
+            throw InvalidCommandForState(.append(command))
         case .catenateURL:
             self.state = .catenating(sentFirstObject: true)
         case .catenateData(.begin):
@@ -200,11 +202,11 @@ extension ClientStateMachine.Append {
     }
 
     /// `true` if a continuation is required, otherwise `false`
-    private mutating func sendCommand_sendingCatenateBytesState(_ command: AppendCommand) {
+    private mutating func sendCommand_sendingCatenateBytesState(_ command: AppendCommand) throws {
         switch command {
         case .start, .beginMessage, .beginCatenate, .endMessage, .catenateURL, .messageBytes, .finish, .endCatenate,
             .catenateData(.begin):
-            preconditionFailure("Invalid command for state: \(self.state)")
+            throw InvalidCommandForState(.append(command))
         case .catenateData(.end):
             self.state = .catenating(sentFirstObject: true)
         case .catenateData(.bytes):

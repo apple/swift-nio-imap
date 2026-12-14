@@ -1004,3 +1004,189 @@ extension ClientStateMachineTests {
         #expect("\(error)" == "InvalidCommandForState(A1 LOGIN \"∅\" \"∅\"\r\n)")
     }
 }
+
+// MARK: - Out-of-context commands
+
+// The state machine rejects a command part that's invalid for the current state with
+// `InvalidCommandForState` instead of trapping: a proxy forwards parts from untrusted peers. When
+// `sendCommand` rejects a part, the state machine drops it, releases its tag, and carries on as if
+// it had never been sent. When a continuation request or `flush()` releases a part and the state
+// machine rejects it then, the connection fails.
+extension ClientStateMachineTests {
+    private static let ok = TaggedResponse.State.ok(.init(text: "OK"))
+    private static let idleStarted = ContinuationRequest.responseText(.init(text: "idling"))
+
+    @Test(
+        "IDLE or AUTHENTICATE pipelined behind a running command throws",
+        arguments: [
+            Command.idleStart,
+            .authenticate(mechanism: .gssAPI, initialResponse: nil),
+        ]
+    )
+    func exclusiveCommandBehindRunningCommandThrows(command: Command) throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop)))
+        #expect(throws: InvalidCommandForState.self) {
+            try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: command)))
+        }
+        #expect(stateMachine.state == .expectingNormalResponse)
+
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == [])
+        #expect(stateMachine.state == .expectingNormalResponse)
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: command))) }
+    }
+
+    @Test(
+        "a command other than DONE during IDLE throws",
+        arguments: [
+            CommandStreamPart.tagged(.init(tag: "A2", command: .noop)),
+            .tagged(.init(tag: "A2", command: .idleStart)),
+            .append(.start(tag: "A2", appendingTo: .inbox)),
+            .continuationResponse("r1"),
+        ]
+    )
+    func nonDoneDuringIdleThrows(part: CommandStreamPart) throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+        _ = try stateMachine.receiveContinuationRequest(Self.idleStarted)
+        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(part) }
+
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.idleDone) }
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == [])
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) }
+    }
+
+    @Test(
+        "a command other than a challenge response while authenticating throws",
+        arguments: [
+            CommandStreamPart.tagged(.init(tag: "A2", command: .noop)),
+            .append(.start(tag: "A2", appendingTo: .inbox)),
+            .idleDone,
+        ]
+    )
+    func nonChallengeResponseWhileAuthenticatingThrows(part: CommandStreamPart) throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(
+            .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
+        )
+        _ = try stateMachine.receiveContinuationRequest(.data("c1"))
+        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(part) }
+
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == [])
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) }
+    }
+
+    @Test("a challenge response before the server's challenge throws")
+    func challengeResponseBeforeChallengeThrows() throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(
+            .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
+        )
+        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
+
+        _ = try stateMachine.receiveContinuationRequest(.data("c1"))
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
+        // Answered once; a second response before the next challenge is out of context too.
+        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.continuationResponse("r2")) }
+    }
+
+    @Test(
+        "a part invalid for the APPEND's progress throws",
+        arguments: [
+            CommandStreamPart.tagged(.init(tag: "A2", command: .noop)),
+            .idleDone,
+            .continuationResponse("r1"),
+            .append(.start(tag: "A2", appendingTo: .inbox)),
+            .append(.messageBytes("0123")),
+            .append(.endMessage),
+            .append(.catenateURL("url1")),
+            .append(.endCatenate),
+            .append(.finish),  // nothing appended yet
+        ]
+    )
+    func invalidPartWhileAppendingThrows(part: CommandStreamPart) throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(part) }
+
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.beginCatenate(options: .init()))) }
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.catenateURL("url1"))) }
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.endCatenate)) }
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.finish)) }
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == [])
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) }
+    }
+
+    @Test(
+        "a part invalid while streaming APPEND bytes throws",
+        arguments: [
+            AppendCommand.beginMessage(message: .init(options: .init(), data: .init(byteCount: 4))),
+            .beginCatenate(options: .init()),
+            .catenateURL("url1"),
+            .finish,
+        ]
+    )
+    func invalidPartWhileStreamingMessageThrows(part: AppendCommand) throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+        _ = try stateMachine.sendCommand(
+            .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 4))))
+        )
+        _ = try stateMachine.receiveContinuationRequest(.data("ready"))
+        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.append(part)) }
+
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.messageBytes("0123"))) }
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.endMessage)) }
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.finish)) }
+    }
+
+    @Test("an APPEND part after FINISH throws")
+    func appendPartAfterFinishThrows() throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+        _ = try stateMachine.sendCommand(.append(.beginCatenate(options: .init())))
+        _ = try stateMachine.sendCommand(.append(.catenateURL("url1")))
+        _ = try stateMachine.sendCommand(.append(.endCatenate))
+        _ = try stateMachine.sendCommand(.append(.finish))
+        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.append(.finish)) }
+
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == [])
+    }
+
+    @Test("a rejected tag isn't running: a response for it is unexpected")
+    func responseForRejectedTagIsUnexpected() throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop)))
+        #expect(throws: InvalidCommandForState.self) {
+            try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart)))
+        }
+        #expect(throws: UnexpectedResponse.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok)))
+        }
+    }
+
+    @Test("a part rejected after a rejected IDLE keeps the tolerance for a late DONE")
+    func rejectedPartAfterRejectedIdleKeepsDoneTolerance() throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+        _ = try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "no")))))
+        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
+        #expect(stateMachine.state == .idleRejected)
+
+        #expect(try stateMachine.sendCommand(.idleDone) == .succeed(nil))
+        #expect(stateMachine.state == .expectingNormalResponse)
+    }
+
+    @Test("a part queued behind IDLE and rejected when the confirmation releases it fails the connection")
+    func queuedPartRejectedOnContinuationFailsConnection() throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+        // Held: IDLE awaits its `+`.
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) == nil)
+        #expect(try stateMachine.flush() == [])
+
+        #expect(throws: InvalidCommandForState.self) { try stateMachine.receiveContinuationRequest(Self.idleStarted) }
+        #expect(stateMachine.state == .error)
+    }
+}

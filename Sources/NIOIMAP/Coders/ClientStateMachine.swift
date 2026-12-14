@@ -582,7 +582,7 @@ extension ClientStateMachine {
     private mutating func sendTaggedCommand(
         _ command: TaggedCommand,
         promise: EventLoopPromise<Void>?
-    ) -> SendableChunks {
+    ) throws -> SendableChunks {
         guard case .expectingNormalResponse = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
         }
@@ -592,13 +592,11 @@ extension ClientStateMachine {
 
         switch command.command {
         case .idleStart:
-            // Traps if another command, e.g. the previous IDLE, still awaits its tagged response,
-            // instead of failing the connection; see #858.
-            self.guardAgainstMultipleRunningCommands()
+            try self.guardAgainstMultipleRunningCommands(command)
             self.state = .idle(Idle(tag: command.tag))
             return .init(chunks: [context.nextChunk().chunk], nextContext: nil)
         case .authenticate:
-            self.guardAgainstMultipleRunningCommands()
+            try self.guardAgainstMultipleRunningCommands(command)
             self.state = .authenticating(Authentication())
             return .init(chunks: [context.nextChunk().chunk], nextContext: nil)
         default:
@@ -695,10 +693,12 @@ extension ClientStateMachine {
         return .init(chunks: results, nextContext: nil)
     }
 
-    /// Throws an error if more than one command is running, otherwise does nothing.
-    /// End users are required to ensure command pipelining compatibility.
-    private func guardAgainstMultipleRunningCommands() {
-        precondition(self.activeCommandTags.count == 1)
+    /// Throws if another command is running, for example a previous IDLE that still awaits its
+    /// tagged response. Callers must ensure command pipelining compatibility.
+    private func guardAgainstMultipleRunningCommands(_ command: TaggedCommand) throws {
+        guard self.activeCommandTags.count == 1 else {
+            throw InvalidCommandForState(.tagged(command))
+        }
     }
 
     // Default sink, `IMAPOutputBuffer`, on purpose: a sink handing the channel slices of one
@@ -736,19 +736,40 @@ extension ClientStateMachine {
             preconditionFailure("You can't send a non-existent command")
         }
 
+        do {
+            return try self.sendNextCommand(command, promise: promise)
+        } catch let error as InvalidCommandForState {
+            // The part is dropped, so its tag isn't running. For example, `A2 IDLE` behind a running `A1 NOOP`.
+            if let tag = command.tag {
+                self.activeCommandTags.remove(tag)
+            }
+            throw error
+        }
+    }
+
+    private mutating func sendNextCommand(
+        _ command: CommandStreamPart,
+        promise: EventLoopPromise<Void>?
+    ) throws -> SendableChunks? {
         switch self.state {
         case .expectingNormalResponse:
             return try self.sendNextCommand_expectingNormalResponse(command: command, promise: promise)
         case .idleRejected:
             // The next command ends the tolerance for a late DONE; a DONE behind it is out of context.
+            // A rejected part wasn't sent, so the tolerance stays.
             self.state = .expectingNormalResponse
-            return try self.sendNextCommand_expectingNormalResponse(command: command, promise: promise)
+            do {
+                return try self.sendNextCommand_expectingNormalResponse(command: command, promise: promise)
+            } catch {
+                self.state = .idleRejected
+                throw error
+            }
         case .idle:
-            return self.sendNextCommand_idle(command: command, promise: promise)
+            return try self.sendNextCommand_idle(command: command, promise: promise)
         case .authenticating:
-            return self.sendNextCommand_authenticating(command: command, promise: promise)
+            return try self.sendNextCommand_authenticating(command: command, promise: promise)
         case .appending:
-            return self.sendNextCommand_appending(command: command, promise: promise)
+            return try self.sendNextCommand_appending(command: command, promise: promise)
         case .expectingLiteralContinuationRequest, .appendingLiteral:
             // if we're waiting for a continuation request
             // the by definition we can't do anything
@@ -777,7 +798,7 @@ extension ClientStateMachine {
             // untrusted bytes). Throw rather than crash the process.
             throw InvalidCommandForState(command)
         case .tagged(let tc):
-            return self.sendTaggedCommand(tc, promise: promise)
+            return try self.sendTaggedCommand(tc, promise: promise)
         case .append(let ac):
             return try self.sendAppendCommand(ac, promise: promise)
         }
@@ -789,16 +810,12 @@ extension ClientStateMachine {
     private mutating func sendNextCommand_idle(
         command: CommandStreamPart,
         promise: EventLoopPromise<Void>?
-    ) -> SendableChunks {
+    ) throws -> SendableChunks {
         guard case .idle(var idleStateMachine) = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
         }
-        // Traps instead of failing the connection; see #858.
-        guard command == .idleDone else {
-            preconditionFailure("Invalid command when idle \(command)")
-        }
 
-        idleStateMachine.sendCommand(command)
+        try idleStateMachine.sendCommand(command)
         self.state = .expectingNormalResponse
         var context = ActiveEncodeContext(buffer: self.makeEncodeBuffer(command), promise: promise)
         let (chunk, nextStep) = context.nextChunk()
@@ -812,15 +829,15 @@ extension ClientStateMachine {
     private mutating func sendNextCommand_authenticating(
         command: CommandStreamPart,
         promise: EventLoopPromise<Void>?
-    ) -> SendableChunks {
+    ) throws -> SendableChunks {
         guard case .authenticating(var authenticatingStateMachine) = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
         }
         guard case .continuationResponse(let data) = command else {
-            preconditionFailure("Continuation responses only")
+            throw InvalidCommandForState(command)
         }
 
-        authenticatingStateMachine.sendCommand(command)
+        try authenticatingStateMachine.sendCommand(command)
         self.state = .authenticating(authenticatingStateMachine)
         var context = ActiveEncodeContext(buffer: self.makeEncodeBuffer(.continuationResponse(data)), promise: promise)
         let (chunk, nextStep) = context.nextChunk()
@@ -835,13 +852,13 @@ extension ClientStateMachine {
     private mutating func sendNextCommand_appending(
         command: CommandStreamPart,
         promise: EventLoopPromise<Void>?
-    ) -> SendableChunks? {
+    ) throws -> SendableChunks? {
         guard case .appending(var appendingStateMachine) = self.state
         else {
             preconditionFailure("Invalid state: \(self.state)")
         }
         guard case .append(let command) = command else {
-            preconditionFailure("Append commands only in this state")
+            throw InvalidCommandForState(command)
         }
 
         // If we're pending a continuation (e.g. after sending a message literal header)
@@ -863,7 +880,7 @@ extension ClientStateMachine {
         )
         encodeBuffer.writeCommandStream(.append(command))
 
-        appendingStateMachine.sendCommand(.append(command))
+        try appendingStateMachine.sendCommand(.append(command))
         var context = ActiveEncodeContext(buffer: encodeBuffer, promise: promise)
         let (chunk, nextStep) = context.nextChunk()
         return .init(
