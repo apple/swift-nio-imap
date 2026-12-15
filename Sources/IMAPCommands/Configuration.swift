@@ -37,12 +37,19 @@ extension IMAPConnection {
 
         /// The TLS settings for the connection, used when ``useTLS`` is `true`.
         ///
-        /// Defaults to `TLSConfiguration.makeClientConfiguration()`: the platform's trust roots,
-        /// full certificate verification, and any TLS version from 1.0 up. Set
-        /// `minimumTLSVersion` to refuse older versions (RFC 8996 deprecates TLS 1.0 and 1.1),
-        /// `trustRoots` for a server whose certificate a private CA issued, or a client
-        /// certificate.
+        /// Defaults to ``defaultTLSConfiguration``: the platform's trust roots, full certificate
+        /// verification, and TLS 1.3 or later. Set `minimumTLSVersion` to `.tlsv12` for a server
+        /// that doesn't offer TLS 1.3 yet, `trustRoots` for a server whose certificate a private CA
+        /// issued, or a client certificate.
         public var tlsConfiguration: TLSConfiguration
+
+        /// The TLS settings used unless others are given: `TLSConfiguration.makeClientConfiguration()`
+        /// with `minimumTLSVersion` set to `.tlsv13`.
+        public static var defaultTLSConfiguration: TLSConfiguration {
+            var configuration = TLSConfiguration.makeClientConfiguration()
+            configuration.minimumTLSVersion = .tlsv13
+            return configuration
+        }
 
         /// Controls connection-level debug logging.
         public enum Logging: Hashable, Sendable {
@@ -67,7 +74,7 @@ extension IMAPConnection {
         public init(
             endpoint: Endpoint,
             useTLS: Bool,
-            tlsConfiguration: TLSConfiguration = .makeClientConfiguration(),
+            tlsConfiguration: TLSConfiguration = defaultTLSConfiguration,
             logging: Logging
         ) {
             self.endpoint = endpoint
@@ -94,7 +101,7 @@ extension IMAPConnection.Configuration {
         hostname: String,
         port: UInt16,
         useTLS: Bool,
-        tlsConfiguration: TLSConfiguration = .makeClientConfiguration(),
+        tlsConfiguration: TLSConfiguration = defaultTLSConfiguration,
         logging: Logging
     ) {
         self.init(

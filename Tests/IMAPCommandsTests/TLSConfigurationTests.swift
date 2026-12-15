@@ -37,32 +37,45 @@ private enum TLSConfigurationTests {
 
         await #expect(throws: (any Error).self) {
             try await IMAPConnection.withConnection(
-                configuration: clientConfiguration(port: server.port, tls: .makeClientConfiguration())
+                configuration: clientConfiguration(
+                    port: server.port,
+                    tls: IMAPConnection.Configuration.defaultTLSConfiguration
+                )
             ) { _, _ in }
         }
     }
 
-    /// A server that offers nothing newer than TLS 1.1 is accepted by default, and refused once
-    /// the minimum is TLS 1.2.
+    /// A server that offers nothing newer than TLS 1.2 is refused by default, and accepted once
+    /// the minimum is lowered to TLS 1.2.
     @Test(.timeLimit(.minutes(1)))
-    static func minimumTLSVersionRefusesAnOlderServer() async throws {
+    static func refusesTLS12ByDefault() async throws {
         var old = try serverTLS()
-        old.minimumTLSVersion = .tlsv1
-        old.maximumTLSVersion = .tlsv11
+        old.maximumTLSVersion = .tlsv12
         let server = try await LoopbackServer.greetThenStayOpen(tls: old)
         defer { server.shutdown() }
 
-        _ = try await IMAPConnection.withConnection(
-            configuration: clientConfiguration(port: server.port, tls: try clientTLS())
-        ) { greeting, _ in greeting }
-
-        var modern = try clientTLS()
-        modern.minimumTLSVersion = .tlsv12
         await #expect(throws: (any Error).self) {
             try await IMAPConnection.withConnection(
-                configuration: clientConfiguration(port: server.port, tls: modern)
+                configuration: clientConfiguration(port: server.port, tls: try clientTLS())
             ) { _, _ in }
         }
+
+        var lenient = try clientTLS()
+        lenient.minimumTLSVersion = .tlsv12
+        _ = try await IMAPConnection.withConnection(
+            configuration: clientConfiguration(port: server.port, tls: lenient)
+        ) { greeting, _ in greeting }
+    }
+
+    @Test
+    static func defaultRequiresTLS13() {
+        let configuration = IMAPConnection.Configuration(
+            hostname: "mail.example.com",
+            port: 993,
+            useTLS: true,
+            logging: .noLogging
+        )
+        #expect(configuration.tlsConfiguration.minimumTLSVersion == .tlsv13)
     }
 
     @Test
@@ -79,14 +92,14 @@ private enum TLSConfigurationTests {
                     hostname: "mail.example.com",
                     port: 993,
                     useTLS: true,
-                    tlsConfiguration: .makeClientConfiguration(),
+                    tlsConfiguration: IMAPConnection.Configuration.defaultTLSConfiguration,
                     logging: .noLogging
                 )
         )
 
-        var stricter = plain
-        stricter.tlsConfiguration.minimumTLSVersion = .tlsv12
-        #expect(plain != stricter)
+        var lenient = plain
+        lenient.tlsConfiguration.minimumTLSVersion = .tlsv12
+        #expect(plain != lenient)
     }
 
     // MARK: -
@@ -108,9 +121,9 @@ private enum TLSConfigurationTests {
         )
     }
 
-    /// Trusts the test certificate, and nothing else.
+    /// The default settings, trusting the test certificate and nothing else.
     private static func clientTLS() throws -> TLSConfiguration {
-        var tls = TLSConfiguration.makeClientConfiguration()
+        var tls = IMAPConnection.Configuration.defaultTLSConfiguration
         tls.trustRoots = .certificates([try NIOSSLCertificate(bytes: Array(certificatePEM.utf8), format: .pem)])
         return tls
     }

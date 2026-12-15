@@ -21,12 +21,12 @@ let configuration = IMAPConnection.Configuration(
 )
 ```
 
-With `useTLS`, the connection uses ``IMAPConnection/Configuration/tlsConfiguration``: by default the platform's trust roots, full certificate verification, and any TLS version from 1.0 up. Pass your own to change that, for example to refuse TLS 1.0 and 1.1 (deprecated by RFC 8996) or to trust a private certificate authority:
+With `useTLS`, the connection uses ``IMAPConnection/Configuration/tlsConfiguration``: by default ``IMAPConnection/Configuration/defaultTLSConfiguration``: the platform's trust roots, full certificate verification, and TLS 1.3 or later. Pass your own to change that, for example to also accept TLS 1.2 from a server that doesn't offer 1.3 yet, or to trust a private certificate authority:
 
 ```swift
 import NIOSSL
 
-var tls = TLSConfiguration.makeClientConfiguration()
+var tls = IMAPConnection.Configuration.defaultTLSConfiguration
 tls.minimumTLSVersion = .tlsv12
 
 let configuration = IMAPConnection.Configuration(
