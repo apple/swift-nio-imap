@@ -424,4 +424,62 @@ enum IMAPConnectionLifecycleTests {
             "IMAPClientHandler must be in the pipeline before the channel registers."
         )
     }
+
+    /// `IMAPClientHandler` closes the channel right after firing a fault, so a write racing it fails
+    /// with `ioOnClosedChannel`. Commands must still fail with the fault, not with that.
+    @Test(.timeLimit(.minutes(3)))
+    static func faultIsReportedRatherThanTheCloseItCauses() async throws {
+        let answered = LockedBox(false)
+        let (server, _) = try await LoopbackServer.scripted(replyDelay: .milliseconds(50)) { _ in
+            // Once: a tag no command has, which the handler faults on.
+            let isFirst = answered.withLock { answered in
+                defer { answered = true }
+                return !answered
+            }
+            return isFirst ? ["UNKNOWN OK unknown tag"] : []
+        }
+        defer { server.shutdown() }
+
+        let configuration = IMAPConnection.Configuration(
+            hostname: "127.0.0.1",
+            port: server.port,
+            useTLS: false,
+            logging: .noLogging
+        )
+        /// Bounds the writes racing the fault, should it never come.
+        let maximumRacingWrites = 100_000
+
+        let thrown = LockedBox<IMAPConnection.Error?>(nil)
+        let finished = await finishesWithoutStalling {
+            try? await IMAPConnection.withConnection(configuration: configuration) { _, connection in
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        do {
+                            try await connection.send(.noop) { _, responses in
+                                _ = try await responses.waitForCompletion()
+                            }
+                        } catch {
+                            thrown.withLock { $0 = error as? IMAPConnection.Error }
+                        }
+                    }
+                    // Keeps writing across the fault, so that a write meets the closed channel.
+                    for _ in 0..<maximumRacingWrites where thrown.withLock({ $0 }) == nil {
+                        group.addTask {
+                            _ = try? await connection.send(.noop) { _, responses in
+                                try await responses.waitForCompletion()
+                            }
+                        }
+                        await Task.yield()
+                    }
+                }
+            }
+        }
+
+        #expect(finished)
+        let error = thrown.withLock { $0 }
+        guard case .connectionFailed(let cause) = error, cause is UnexpectedResponse else {
+            Issue.record("Expected the handler's UnexpectedResponse, got \(error as Any).")
+            return
+        }
+    }
 }

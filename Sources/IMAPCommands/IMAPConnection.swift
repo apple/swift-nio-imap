@@ -556,6 +556,11 @@ extension IMAPConnection {
                     group.addTask {
                         do {
                             try await outboundWriter.run(outbound: outbound)
+                        } catch let error as ChannelError where error == .ioOnClosedChannel {
+                            // The channel closed under a write. The inbound side ends too and
+                            // records why, e.g. the fault `IMAPClientHandler` fired before closing:
+                            // recording this first would hide it.
+                            return
                         } catch {
                             // Tear the connection down: the channel is gone, so anything the
                             // caller does next must fail with this error rather than park.
