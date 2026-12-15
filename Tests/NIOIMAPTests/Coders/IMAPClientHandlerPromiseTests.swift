@@ -554,6 +554,33 @@ struct IMAPClientHandlerPromiseTests {
 
     // MARK: Closing on a fault
 
+    @Test("a fault from a write in a completion callback stops the continuation request being forwarded")
+    func reentrantFaultSuppressesContinuationForward() {
+        let session = Session()
+        let log = EventLog()
+        #expect(throws: Never.self) { try session.channel.pipeline.syncOperations.addHandler(log) }
+        let a1 = session.write(Self.login("A1"))
+        // `DONE` outside IDLE: a client bug, so a fault.
+        a1.whenSuccess { session.channel.writeAndFlush(IMAPClientHandler.Message.part(.idleDone), promise: nil) }
+
+        session.read("+ ok\r\n")
+        #expect(log.events == [.error, .inactive])
+    }
+
+    @Test("a fault from a write in a completion callback stops the response being forwarded")
+    func reentrantFaultSuppressesResponseForward() {
+        let session = Session()
+        let log = EventLog()
+        #expect(throws: Never.self) { try session.channel.pipeline.syncOperations.addHandler(log) }
+        _ = session.write(.tagged(.init(tag: "A1", command: .idleStart)))
+        let done = session.write(.idleDone)
+        // The NO absorbs `done`; a second `DONE` has nothing to end.
+        done.whenSuccess { session.channel.writeAndFlush(IMAPClientHandler.Message.part(.idleDone), promise: nil) }
+
+        session.read("A1 NO no idle\r\n")
+        #expect(log.events == [.error, .inactive])
+    }
+
     @Test("a fault closes the channel; a write handed on unflushed before it is never flushed")
     func faultClosesChannel() {
         let session = Session()
@@ -850,6 +877,36 @@ private final class ErrorRecorder: ChannelInboundHandler {
         case .flush:
             context.flush()
         }
+    }
+}
+
+/// Records what reaches the end of the pipeline, in order, and consumes it.
+private final class EventLog: ChannelInboundHandler {
+    typealias InboundIn = Response
+
+    enum Event: Equatable {
+        case read
+        case event
+        case error
+        case inactive
+    }
+
+    private(set) var events: [Event] = []
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        self.events.append(.read)
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        self.events.append(.event)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: any Error) {
+        self.events.append(.error)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.events.append(.inactive)
     }
 }
 

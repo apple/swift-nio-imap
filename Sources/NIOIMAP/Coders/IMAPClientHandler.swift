@@ -156,12 +156,17 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
         of input: ResponseOrContinuationRequest,
         context: ChannelHandlerContext
     ) {
+        // A promise callback run below may fail the connection, which closes the channel: nothing may
+        // be forwarded after that. A failure in `effects` itself, e.g. `* BYE`, still forwards.
+        let failedBefore = self.state.hasFailed
         self.writeChunks(effects.writes, context: context)
         if !effects.writes.isEmpty {
             context.flush()
         }
         self.complete(effects.completions, context: context)
-        self.forward(effects.forward, of: input, context: context)
+        if failedBefore || !self.state.hasFailed {
+            self.forward(effects.forward, of: input, context: context)
+        }
         self.fire(effects.fault, context: context)
     }
 
