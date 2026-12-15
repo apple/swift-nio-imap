@@ -556,15 +556,11 @@ extension IMAPConnection {
                     group.addTask {
                         do {
                             try await outboundWriter.run(outbound: outbound)
-                        } catch let error as ChannelError where error == .ioOnClosedChannel {
-                            // The channel closed under a write. The inbound side ends too and
-                            // records why, e.g. the fault `IMAPClientHandler` fired before closing:
-                            // recording this first would hide it.
-                            return
                         } catch {
+                            guard let reason = Self.closeReason(forOutboundError: error) else { return }
                             // Tear the connection down: the channel is gone, so anything the
                             // caller does next must fail with this error rather than park.
-                            self.close(reason: .failed(error))
+                            self.close(reason: reason)
                             throw error
                         }
                     }
@@ -646,6 +642,19 @@ extension IMAPConnection {
             case .failed(let error): IMAPConnection.Error(wrapping: error)
             }
         }
+    }
+
+    /// Why the outbound task's failure closes the connection, or `nil` if it leaves that to the
+    /// inbound side.
+    ///
+    /// `nil` for `ChannelError.ioOnClosedChannel`: the channel closed under a write, so the inbound
+    /// side ends too and records why, e.g. the fault `IMAPClientHandler` fired before closing.
+    /// Closing is first-wins: recording this first would hide that fault.
+    static func closeReason(forOutboundError error: any Swift.Error) -> CloseReason? {
+        if let error = error as? ChannelError, error == .ioOnClosedChannel {
+            return nil
+        }
+        return .failed(error)
     }
 
     /// Mark the state as closed:
