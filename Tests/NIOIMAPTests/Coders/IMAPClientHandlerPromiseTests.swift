@@ -19,21 +19,17 @@ import Testing
 
 // Every write promise completes exactly once, and with the right outcome (#858).
 //
-// Two failure classes:
-// - Rejection (client fault): one part is dropped; its promise fails with the error, which is also
-//   fired down the pipeline. Its tag is released and the connection stays usable.
-// - Connection fault (server protocol violation): every pending promise fails at once with the fault,
-//   which is fired once. Later input is dropped; later writes are rejected with `InvalidClientState`.
+// One failure class: any fault fails the connection. A rejected write is a client bug (#858: a rejected
+// write is a client bug and fails the connection), a server protocol violation or parse error the
+// server's. Every pending promise fails at once with the fault, which is fired once; writes collected but
+// not yet emitted are dropped. Later input is dropped; later writes fail with `InvalidClientState`
+// without firing anything.
 //
 // Each test ends with `flush()` + `close()`: `EmbeddedChannel` does not fail pending promises on a bare
 // `fireChannelInactive`. `EmbeddedChannel` keeps only the first `errorCaught`, so reads that fire one
 // are wrapped in `#expect(throws:)`.
 @Suite("IMAPClientHandler promises")
 struct IMAPClientHandlerPromiseTests {
-    private static let knownIssue: Comment = "#858 write-promise ownership"
-    private static let queuedTeardownKnownIssue: Comment = "#858: queued parts fail at close, not at the fault"
-    private static let dropAfterFaultKnownIssue: Comment = "#858: input after a fault fires another error"
-
     /// `A1 LOGIN {2}\r\n` waits for `+` before `å "hey"\r\n`.
     private static func login(_ tag: Command.Tag) -> CommandStreamPart {
         .tagged(.init(tag: tag, command: .login(username: "å", password: "hey")))
@@ -42,24 +38,23 @@ struct IMAPClientHandlerPromiseTests {
     private static let loginHead = "A1 LOGIN {2}\r\n"
     private static let loginTail = "å \"hey\"\r\n"
 
-    @Test("L1: a queued DONE that is invalid after `+` is rejected; the literal still goes out")
+    // #858: a rejected write is a client bug and fails the connection.
+    @Test("L1: a queued DONE that is invalid after `+` fails the connection; the literal's tail is dropped")
     func l1InvalidQueuedPartAfterContinuation() {
-        withKnownIssue(Self.knownIssue) {
-            let session = Session()
-            let a1 = session.write(Self.login("A1"))
-            session.expectWire([Self.loginHead])
-            let done = session.write(.idleDone)
-            session.expectWire([])
+        let session = Session()
+        let a1 = session.write(Self.login("A1"))
+        session.expectWire([Self.loginHead])
+        let done = session.write(.idleDone)
+        session.expectWire([])
 
-            session.read("+ ok\r\n", failingWith: InvalidCommandForState.self)
-            session.expectWire([Self.loginTail])
-            session.expectSucceeded(a1)
-            session.expectRejected(done, part: .idleDone)
+        session.read("+ ok\r\n", failingWith: InvalidCommandForState.self)
+        session.expectWire([])
+        session.expectRejected(a1, part: .idleDone)
+        session.expectRejected(done, part: .idleDone)
 
-            session.read("A1 OK done\r\n")
-            session.expectForwarded([.ok("A1")])
-            session.finish([a1, done])
-        }
+        session.read("A1 OK done\r\n")
+        session.expectForwarded([])
+        session.finish([a1, done])
     }
 
     @Test("L2: an unknown tag while a literal is pending fails the literal's promise")
@@ -73,9 +68,8 @@ struct IMAPClientHandlerPromiseTests {
         session.expectForwarded([])
         session.expectFailed(a1, fault: fault)
 
-        // The connection is dead: later writes are rejected.
+        // The connection is dead: later writes fail, without firing another error.
         let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
-        session.expectCaught(InvalidClientState.self)
         session.expectFailed(a2, with: InvalidClientState.self)
         session.expectWire([])
         session.finish([a1, a2])
@@ -106,28 +100,27 @@ struct IMAPClientHandlerPromiseTests {
         session.finish([start])
     }
 
-    @Test("L3/F2: an unflushed part left behind by `+` is sent or rejected by the next write, in order")
+    // #858: a rejected write is a client bug and fails the connection.
+    @Test("L3/F2: an unflushed part left behind by `+` is drained by the next write, in order")
     func l3UnflushedPartBeforeNextWrite() {
-        withKnownIssue(Self.knownIssue) {
-            let session = Session()
-            let a1 = session.write(Self.login("A1"))
-            session.expectWire([Self.loginHead])
-            let done = session.write(.idleDone, .noFlush)
+        let session = Session()
+        let a1 = session.write(Self.login("A1"))
+        session.expectWire([Self.loginHead])
+        let done = session.write(.idleDone, .noFlush)
 
-            // DONE isn't flushed, so `+` leaves it queued.
-            session.read("+ ok\r\n")
-            session.expectWire([Self.loginTail])
-            session.expectSucceeded(a1)
-            session.expectPending(done)
+        // DONE isn't flushed, so `+` leaves it queued.
+        session.read("+ ok\r\n")
+        session.expectWire([Self.loginTail])
+        session.expectSucceeded(a1)
+        session.expectPending(done)
 
-            // The next write drains everything written so far: DONE is rejected, A3 goes out.
-            let a3 = session.write(.tagged(.init(tag: "A3", command: .noop)))
-            session.expectCaught(InvalidCommandForState.self)
-            session.expectRejected(done, part: .idleDone)
-            session.expectWire(["A3 NOOP\r\n"])
-            session.expectSucceeded(a3)
-            session.finish([a1, done, a3])
-        }
+        // The next write drains everything written so far: DONE is rejected, failing A3 with it.
+        let a3 = session.write(.tagged(.init(tag: "A3", command: .noop)))
+        session.expectCaught(InvalidCommandForState.self)
+        session.expectRejected(done, part: .idleDone)
+        session.expectRejected(a3, part: .idleDone)
+        session.expectWire([])
+        session.finish([a1, done, a3])
     }
 
     @Test("L5: an unflushed part behind a continuation goes out on flush")
@@ -160,9 +153,7 @@ struct IMAPClientHandlerPromiseTests {
         session.read("A1 NO rejected\r\n", faultingWith: fault)
         session.expectForwarded([])
         session.expectFailed(a1, fault: fault)
-        withKnownIssue(Self.queuedTeardownKnownIssue) {
-            session.expectFailed(a2, fault: fault)
-        }
+        session.expectFailed(a2, fault: fault)
         session.finish([a1, a2])
     }
 
@@ -179,14 +170,11 @@ struct IMAPClientHandlerPromiseTests {
         let fault = UnexpectedResponse.Kind.taggedWhileExpectingContinuationRequest
         session.read("A1 NO rejected\r\n", faultingWith: fault)
         session.expectFailed(a1, fault: fault)
-        withKnownIssue(Self.queuedTeardownKnownIssue) {
-            session.expectFailed(a2, fault: fault)
-        }
+        session.expectFailed(a2, fault: fault)
 
-        // After a fault, input is dropped: neither forwarded nor a second error.
-        withKnownIssue(Self.dropAfterFaultKnownIssue) {
-            session.read("A0 OK done\r\n")
-        }
+        // After a fault, input is dropped unparsed: neither forwarded nor a second error.
+        session.read("A0 OK done\r\n")
+        session.read(")(\r\n")
         session.expectForwarded([])
         session.finish([a0, a1, a2])
     }
@@ -209,10 +197,8 @@ struct IMAPClientHandlerPromiseTests {
         let fault = UnexpectedResponse.Kind.appendNotWaitingForTaggedResponse
         session.read("A1 NO [OVERQUOTA] too big\r\n", faultingWith: fault)
         session.expectForwarded([])
-        withKnownIssue(Self.queuedTeardownKnownIssue) {
-            for queued in [bytes, end, finish] {
-                session.expectFailed(queued, fault: fault)
-            }
+        for queued in [bytes, end, finish] {
+            session.expectFailed(queued, fault: fault)
         }
         session.finish([start, begin, bytes, end, finish])
     }
@@ -256,54 +242,54 @@ struct IMAPClientHandlerPromiseTests {
         session.finish([a1, start, begin, bytes, end, finish, a3])
     }
 
-    @Test("L7: rejected IDLE absorbs the first held DONE and rejects the second; the NO is forwarded")
+    // #858: a rejected write is a client bug and fails the connection.
+    @Test("L7: rejected IDLE absorbs the first held DONE; the second fails the connection after the NO")
     func l7RejectedIdleWithTwoHeldDones() {
-        withKnownIssue(Self.knownIssue) {
-            let session = Session()
-            let a1 = session.write(.tagged(.init(tag: "A1", command: .idleStart)))
-            session.expectWire(["A1 IDLE\r\n"])
-            let done1 = session.write(.idleDone)
-            let done2 = session.write(.idleDone)
-            session.expectWire([])
+        let session = Session()
+        let a1 = session.write(.tagged(.init(tag: "A1", command: .idleStart)))
+        session.expectWire(["A1 IDLE\r\n"])
+        let done1 = session.write(.idleDone)
+        let done2 = session.write(.idleDone)
+        session.expectWire([])
 
-            session.read("A1 NO no idle\r\n", failingWith: InvalidCommandForState.self)
-            session.expectForwarded([.no("A1", "no idle")])
-            session.expectSucceeded(done1)
-            session.expectRejected(done2, part: .idleDone)
-            session.expectWire([])
+        // The NO is valid, so it is forwarded before the fault.
+        session.read("A1 NO no idle\r\n", failingWith: InvalidCommandForState.self)
+        session.expectForwarded([.no("A1", "no idle")])
+        session.expectSucceeded(done1)
+        session.expectRejected(done2, part: .idleDone)
+        session.expectWire([])
 
-            let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
-            session.expectWire(["A2 NOOP\r\n"])
-            session.expectSucceeded(a2)
-            session.finish([a1, done1, done2, a2])
-        }
+        let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
+        session.expectFailed(a2, with: InvalidClientState.self)
+        session.expectWire([])
+        session.finish([a1, done1, done2, a2])
     }
 
-    @Test("F1: a part rejected while draining after `+` keeps what was drained before it")
-    func f1RejectionKeepsEarlierChunks() {
-        withKnownIssue(Self.knownIssue) {
-            let session = Session()
-            let a0 = session.write(Self.login("A0"))
-            let a1 = session.write(.tagged(.init(tag: "A1", command: .noop)))
-            let idle: CommandStreamPart = .tagged(.init(tag: "A2", command: .idleStart))
-            let a2 = session.write(idle)
-            session.expectWire(["A0 LOGIN {2}\r\n"])
+    // #858: a rejected write is a client bug and fails the connection.
+    @Test("F1: a part rejected while draining after `+` drops and fails what was drained before it")
+    func f1RejectionDropsEarlierChunks() {
+        let session = Session()
+        let a0 = session.write(Self.login("A0"))
+        let a1 = session.write(.tagged(.init(tag: "A1", command: .noop)))
+        let idle: CommandStreamPart = .tagged(.init(tag: "A2", command: .idleStart))
+        let a2 = session.write(idle)
+        session.expectWire(["A0 LOGIN {2}\r\n"])
 
-            // IDLE can't be pipelined behind A0 and A1.
-            session.read("+ ok\r\n", failingWith: InvalidCommandForState.self)
-            session.expectWire([Self.loginTail, "A1 NOOP\r\n"])
-            session.expectSucceeded(a0)
-            session.expectSucceeded(a1)
-            session.expectRejected(a2, part: idle)
-
-            session.read("A0 OK done\r\nA1 OK done\r\n")
-            session.expectForwarded([.ok("A0"), .ok("A1")])
-            session.finish([a0, a1, a2])
+        // IDLE can't be pipelined behind A0 and A1.
+        session.read("+ ok\r\n", failingWith: InvalidCommandForState.self)
+        session.expectWire([])
+        for failed in [a0, a1, a2] {
+            session.expectRejected(failed, part: idle)
         }
+
+        session.read("A0 OK done\r\nA1 OK done\r\n")
+        session.expectForwarded([])
+        session.finish([a0, a1, a2])
     }
 
-    @Test("a duplicate tag is rejected; the original command's OK is still accepted")
-    func duplicateTagRejected() {
+    // #858: a rejected write is a client bug and fails the connection.
+    @Test("a duplicate tag fails the connection; the original command's OK is dropped")
+    func duplicateTagFailsConnection() {
         let session = Session()
         let a1 = session.write(.tagged(.init(tag: "A1", command: .noop)))
         session.expectWire(["A1 NOOP\r\n"])
@@ -314,64 +300,120 @@ struct IMAPClientHandlerPromiseTests {
         session.expectWire([])
 
         session.read("A1 OK done\r\n")
-        session.expectForwarded([.ok("A1")])
+        session.expectForwarded([])
         session.finish([a1, duplicate])
     }
 
+    // #858: a rejected write is a client bug and fails the connection.
     @Test("rejected IDLE: an unflushed NOOP written before DONE ends the DONE tolerance")
     func unflushedCommandEndsDoneToleranceByWriteOrder() {
-        withKnownIssue(Self.knownIssue) {
-            let session = Session()
-            let a1 = session.write(.tagged(.init(tag: "A1", command: .idleStart)))
-            session.expectWire(["A1 IDLE\r\n"])
-            let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)), .noFlush)
+        let session = Session()
+        let a1 = session.write(.tagged(.init(tag: "A1", command: .idleStart)))
+        session.expectWire(["A1 IDLE\r\n"])
+        let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)), .noFlush)
 
-            session.read("A1 NO no idle\r\n")
-            session.expectForwarded([.no("A1", "no idle")])
-            session.expectWire([])
-            session.expectPending(a2)
+        session.read("A1 NO no idle\r\n")
+        session.expectForwarded([.no("A1", "no idle")])
+        session.expectWire([])
+        session.expectPending(a2)
 
-            // Write order is IDLE, NOOP, DONE. NOOP is the first command after the rejection, so it ends
-            // the tolerance for the rejected IDLE's DONE: DONE is out of context and rejected. Absorbing
-            // DONE because it was flushed first would reorder it before NOOP.
-            let done = session.write(.idleDone)
-            session.expectCaught(InvalidCommandForState.self)
-            session.expectRejected(done, part: .idleDone)
-            session.expectWire(["A2 NOOP\r\n"])
-            session.expectSucceeded(a2)
-            session.finish([a1, a2, done])
-        }
+        // Write order is IDLE, NOOP, DONE. NOOP is the first command after the rejection, so it ends
+        // the tolerance for the rejected IDLE's DONE: DONE is out of context and fails the connection,
+        // and NOOP, drained with it, is dropped. Absorbing DONE because it was flushed first would
+        // reorder it before NOOP.
+        let done = session.write(.idleDone)
+        session.expectCaught(InvalidCommandForState.self)
+        session.expectRejected(done, part: .idleDone)
+        session.expectRejected(a2, part: .idleDone)
+        session.expectWire([])
+        session.finish([a1, a2, done])
     }
 
-    @Test("after a rejection while draining, later parts still go out and the rejected tag is free")
-    func livenessAfterRejection() {
-        withKnownIssue(Self.knownIssue) {
-            let session = Session()
-            let a1 = session.write(Self.login("A1"))
-            let idle: CommandStreamPart = .tagged(.init(tag: "A2", command: .idleStart))
-            let a2 = session.write(idle)
-            let a3 = session.write(.tagged(.init(tag: "A3", command: .noop)))
-            session.expectWire([Self.loginHead])
+    // #858: a rejected write is a client bug and fails the connection.
+    @Test("a rejection while draining fails every pending write and the connection")
+    func rejectionWhileDrainingKillsConnection() {
+        let session = Session()
+        let a1 = session.write(Self.login("A1"))
+        let idle: CommandStreamPart = .tagged(.init(tag: "A2", command: .idleStart))
+        let a2 = session.write(idle)
+        let a3 = session.write(.tagged(.init(tag: "A3", command: .noop)))
+        session.expectWire([Self.loginHead])
 
-            session.read("+ ok\r\n", failingWith: InvalidCommandForState.self)
-            session.expectWire([Self.loginTail, "A3 NOOP\r\n"])
-            session.expectSucceeded(a1)
-            session.expectRejected(a2, part: idle)
-            session.expectSucceeded(a3)
-
-            session.read("A1 OK done\r\nA3 OK done\r\n")
-            session.expectForwarded([.ok("A1"), .ok("A3")])
-
-            let retry = session.write(idle)
-            session.expectWire(["A2 IDLE\r\n"])
-            session.read("+ idling\r\n")
-            session.expectForwarded([.idleStarted])
-            let done = session.write(.idleDone)
-            session.expectWire(["DONE\r\n"])
-            session.read("A2 OK done\r\n")
-            session.expectForwarded([.ok("A2")])
-            session.finish([a1, a2, a3, retry, done])
+        session.read("+ ok\r\n", failingWith: InvalidCommandForState.self)
+        session.expectWire([])
+        for failed in [a1, a2, a3] {
+            session.expectRejected(failed, part: idle)
         }
+
+        session.read("A1 OK done\r\n")
+        session.expectForwarded([])
+
+        let retry = session.write(idle)
+        session.expectFailed(retry, with: InvalidClientState.self)
+        session.expectWire([])
+        session.finish([a1, a2, a3, retry])
+    }
+
+    @Test("rejected IDLE: a DONE written before a NOOP is absorbed in write order, even unflushed")
+    func doneBeforeCommandIsAbsorbedByWriteOrder() {
+        let session = Session()
+        let a1 = session.write(.tagged(.init(tag: "A1", command: .idleStart)))
+        session.expectWire(["A1 IDLE\r\n"])
+        let done = session.write(.idleDone, .noFlush)
+        let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)), .noFlush)
+
+        // DONE heads the queue: absorbing it writes nothing, so it needn't wait for the flush. NOOP must.
+        session.read("A1 NO no idle\r\n")
+        session.expectForwarded([.no("A1", "no idle")])
+        session.expectSucceeded(done)
+        session.expectPending(a2)
+        session.expectWire([])
+
+        session.flush()
+        session.expectWire(["A2 NOOP\r\n"])
+        session.expectSucceeded(a2)
+        session.finish([a1, done, a2])
+    }
+
+    @Test("a parse error fails every pending write; later writes fail without another error")
+    func parseErrorTearsDown() {
+        let session = Session()
+        let a1 = session.write(Self.login("A1"))
+        let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
+        session.expectWire([Self.loginHead])
+
+        let parseError = session.read(")(\r\n", failingWith: IMAPDecoderError.self)
+        for failed in [a1, a2] {
+            let error = session.expectFailed(failed, with: IMAPDecoderError.self)
+            #expect(error?.buffer == parseError?.buffer)
+        }
+
+        let a3 = session.write(.tagged(.init(tag: "A3", command: .noop)))
+        session.expectFailed(a3, with: InvalidClientState.self)
+        session.expectWire([])
+        session.finish([a1, a2, a3])
+    }
+
+    @Test("a write rejected from a read's callback stops decoding that read")
+    func reentrantRejectionStopsDecoding() {
+        let session = Session()
+        let errors = ErrorRecorder()
+        #expect(throws: Never.self) {
+            try session.channel.pipeline.syncOperations.addHandler(
+                WriteOnResponse(trigger: .ok("A1"), part: .idleDone)
+            )
+            try session.channel.pipeline.syncOperations.addHandler(errors)
+        }
+        let a1 = session.write(.tagged(.init(tag: "A1", command: .noop)))
+        session.expectWire(["A1 NOOP\r\n"])
+
+        // The DONE written while `A1 OK` is forwarded fails the connection. The garbage behind it, in
+        // the same read, must not be parsed: that would fire a parse error too.
+        session.read("A1 OK done\r\n)(\r\n")
+        session.expectForwarded([.ok("A1")])
+        #expect(errors.errors.count == 1)
+        #expect(errors.errors.first is InvalidCommandForState)
+        session.finish([a1])
     }
 }
 
@@ -529,6 +571,43 @@ extension IMAPClientHandlerPromiseTests {
                 Issue.record("Write #\(index) still pending after close", sourceLocation: sourceLocation)
             }
         }
+    }
+}
+
+/// Writes `part` when `trigger` is read, from inside the read.
+private final class WriteOnResponse: ChannelInboundHandler {
+    typealias InboundIn = Response
+    typealias InboundOut = Response
+
+    private let trigger: Response
+    private let part: CommandStreamPart
+
+    init(trigger: Response, part: CommandStreamPart) {
+        self.trigger = trigger
+        self.part = part
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let response = self.unwrapInboundIn(data)
+        context.fireChannelRead(data)
+        guard response == self.trigger else { return }
+        context.writeAndFlush(NIOAny(IMAPClientHandler.Message.part(self.part)), promise: nil)
+    }
+}
+
+/// Consumes every error, where `EmbeddedChannel` keeps only the first.
+private final class ErrorRecorder: ChannelInboundHandler {
+    typealias InboundIn = Response
+    typealias InboundOut = Response
+
+    private(set) var errors: [any Error] = []
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        context.fireChannelRead(data)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: any Error) {
+        self.errors.append(error)
     }
 }
 

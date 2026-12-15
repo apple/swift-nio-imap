@@ -638,7 +638,7 @@ struct IMAPClientHandlerTests {
     }
 
     @Test(
-        "parts out of context fail the write, not the process",
+        "parts out of context fail the write and the connection, not the process",
         arguments: [
             CommandStreamPart.continuationResponse("r1"),
             .idleDone,
@@ -655,13 +655,14 @@ struct IMAPClientHandlerTests {
         }
         #expect(error is InvalidCommandForState)
 
-        // The connection stays usable.
-        helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)))
-        helper.expectOutboundString("A1 NOOP\r\n")
+        // #858: a rejected write is a client bug and fails the connection.
+        let later = helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)), wait: false)
+        helper.expectFailed(later, with: InvalidClientState.self)
+        helper.expectNoOutboundString()
         helper.check()
     }
 
-    @Test("IDLE pipelined behind a running command fails the write, not the process")
+    @Test("IDLE pipelined behind a running command fails the write and the connection, not the process")
     func pipelinedIdleFailsWrite() {
         var helper = Helper()
 
@@ -675,11 +676,16 @@ struct IMAPClientHandlerTests {
         }
         #expect(error is InvalidCommandForState)
 
-        // The rejected tag is free again.
+        // #858: a rejected write is a client bug and fails the connection: A1's OK is dropped, and nothing
+        // more goes out.
         helper.writeInbound("A1 OK ok\r\n")
-        helper.expectInbound(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "ok")))))
-        helper.writeOutbound(.tagged(.init(tag: "A2", command: .idleStart)), wait: false)
-        helper.expectOutboundString("A2 IDLE\r\n")
+        #expect(throws: Never.self) {
+            let forwarded = try helper.channel.readInbound(as: Response.self)
+            #expect(forwarded == nil)
+        }
+        let retry = helper.writeOutbound(.tagged(.init(tag: "A2", command: .idleStart)), wait: false)
+        helper.expectFailed(retry, with: InvalidClientState.self)
+        helper.expectNoOutboundString()
         helper.check()
     }
 

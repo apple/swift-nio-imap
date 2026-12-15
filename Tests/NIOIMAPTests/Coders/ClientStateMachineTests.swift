@@ -26,32 +26,30 @@ private func makeStateMachine() -> TestStateMachine {
 }
 
 extension ClientStateMachine.Effects {
-    /// The error of the first rejection or failure, or the fault.
+    /// The fault, or the error of the first failure.
     var error: (any Error)? {
         self.fault?.error ?? self.completions.lazy.compactMap(\.error).first
     }
 
-    /// Whether a part was rejected or failed, or the connection faulted.
+    /// Whether a promise failed, or the connection faulted.
     var hasError: Bool { self.error != nil }
 
-    /// The error of the first rejection.
+    /// The error of a rejected part. #858: a rejected write is a client bug and fails the connection, so
+    /// it is the fault.
     var rejection: (any Error)? {
-        for case .reject(_, let error) in self.completions {
-            return error
-        }
-        return nil
+        self.fault?.error
     }
 
     /// Nothing to perform.
     var isEmpty: Bool {
         self.writes.isEmpty && self.completions.isEmpty && self.forward == .none && self.fault == nil
-        }
+    }
 }
 
 extension ClientStateMachine.Completion {
     var promise: P? {
         switch self {
-        case .succeed(let promise), .reject(let promise, _), .fail(let promise, _):
+        case .succeed(let promise), .fail(let promise, _):
             promise
         }
     }
@@ -60,7 +58,7 @@ extension ClientStateMachine.Completion {
         switch self {
         case .succeed:
             nil
-        case .reject(_, let error), .fail(_, let error):
+        case .fail(_, let error):
             error
         }
     }
@@ -87,10 +85,9 @@ func == (lhs: TestStateMachine.Completion, rhs: TestStateMachine.Completion) -> 
     switch (lhs, rhs) {
     case (.succeed(let lhs), .succeed(let rhs)):
         lhs == rhs
-    case (.reject(let lhsPromise, let lhsError), .reject(let rhsPromise, let rhsError)),
-        (.fail(let lhsPromise, let lhsError), .fail(let rhsPromise, let rhsError)):
+    case (.fail(let lhsPromise, let lhsError), .fail(let rhsPromise, let rhsError)):
         lhsPromise == rhsPromise && sameError(lhsError, rhsError)
-    case (.succeed, _), (.reject, _), (.fail, _):
+    case (.succeed, _), (.fail, _):
         false
     }
 }
@@ -341,19 +338,10 @@ extension ClientStateMachineTests {
 
         // After its `+`, the server must wait for DONE (RFC 2177 §3).
         #expect(
-            stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "IDLE terminated"))))).fault?.error
+            stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "IDLE terminated"))))).fault?
+                .error
                 is UnexpectedResponse
         )
-        #expect(stateMachine.state == .error)
-    }
-
-    @Test("a fatal response during IDLE is an error")
-    func fatalWhileIdlingIsAnError() {
-        var stateMachine = makeStateMachine()
-        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
-        #expect(!stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling"))).hasError)
-
-        #expect(stateMachine.receiveResponse(.fatal(.init(text: "Autologout"))).fault?.error is UnexpectedResponse)
         #expect(stateMachine.state == .error)
     }
 
@@ -1019,13 +1007,27 @@ extension ClientStateMachineTests {
 // MARK: - Out-of-context commands
 
 // The state machine rejects a command part that's invalid for the current state with
-// `InvalidCommandForState` instead of trapping: a proxy forwards parts from untrusted peers. When
-// `sendCommand` rejects a part, the state machine drops it, releases its tag, and carries on as if
-// it had never been sent. When a continuation request or `flush()` releases a part and the state
-// machine rejects it then, the connection fails.
+// `InvalidCommandForState` instead of trapping: a proxy forwards parts from untrusted peers. #858: a
+// rejected write is a client bug and fails the connection, whether `sendCommand` rejects the part or a
+// continuation request, response or `flush()` releases it: every pending promise fails, and nothing more
+// is sent.
 extension ClientStateMachineTests {
     private static let ok = TaggedResponse.State.ok(.init(text: "OK"))
     private static let idleStarted = ContinuationRequest.responseText(.init(text: "idling"))
+
+    /// Expects the connection failed: no state to send in, and a later write fails without a fault.
+    private static func expectFailedConnection(
+        _ stateMachine: inout TestStateMachine,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        #expect(stateMachine.state == .error, sourceLocation: sourceLocation)
+        let later = 99
+        #expect(
+            stateMachine.sendCommand(.tagged(.init(tag: "Z1", command: .noop)), promise: later)
+                == Effects(completions: [.fail(later, InvalidClientState())]),
+            sourceLocation: sourceLocation
+        )
+    }
 
     @Test(
         "IDLE or AUTHENTICATE pipelined behind a running command throws",
@@ -1037,15 +1039,16 @@ extension ClientStateMachineTests {
     func exclusiveCommandBehindRunningCommandThrows(command: Command) {
         var stateMachine = makeStateMachine()
         _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop)))
+        let part = CommandStreamPart.tagged(.init(tag: "A2", command: command))
+        let rejected = 1
         #expect(
-            stateMachine.sendCommand(.tagged(.init(tag: "A2", command: command))).rejection
-                is InvalidCommandForState
+            stateMachine.sendCommand(part, promise: rejected)
+                == Effects(
+                    completions: [.fail(rejected, InvalidCommandForState(part))],
+                    fault: .init(error: InvalidCommandForState(part))
+                )
         )
-        #expect(stateMachine.state == .expectingNormalResponse)
-
-        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == Effects(forward: .response))
-        #expect(stateMachine.state == .expectingNormalResponse)
-        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: command))).hasError)
+        Self.expectFailedConnection(&stateMachine)
     }
 
     @Test(
@@ -1062,10 +1065,7 @@ extension ClientStateMachineTests {
         _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
         _ = stateMachine.receiveContinuationRequest(Self.idleStarted)
         #expect(stateMachine.sendCommand(part).rejection is InvalidCommandForState)
-
-        #expect(!stateMachine.sendCommand(.idleDone).hasError)
-        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == Effects(forward: .response))
-        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).hasError)
+        Self.expectFailedConnection(&stateMachine)
     }
 
     @Test(
@@ -1083,10 +1083,7 @@ extension ClientStateMachineTests {
         )
         _ = stateMachine.receiveContinuationRequest(.data("c1"))
         #expect(stateMachine.sendCommand(part).rejection is InvalidCommandForState)
-
-        #expect(!stateMachine.sendCommand(.continuationResponse("r1")).hasError)
-        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == Effects(forward: .response))
-        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).hasError)
+        Self.expectFailedConnection(&stateMachine)
     }
 
     @Test("a challenge response before the server's challenge throws")
@@ -1096,7 +1093,15 @@ extension ClientStateMachineTests {
             .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
         )
         #expect(stateMachine.sendCommand(.continuationResponse("r1")).rejection is InvalidCommandForState)
+        Self.expectFailedConnection(&stateMachine)
+    }
 
+    @Test("a second challenge response before the next challenge throws")
+    func secondChallengeResponseBeforeChallengeThrows() {
+        var stateMachine = makeStateMachine()
+        _ = stateMachine.sendCommand(
+            .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
+        )
         _ = stateMachine.receiveContinuationRequest(.data("c1"))
         #expect(!stateMachine.sendCommand(.continuationResponse("r1")).hasError)
         // Answered once; a second response before the next challenge is out of context too.
@@ -1121,13 +1126,7 @@ extension ClientStateMachineTests {
         var stateMachine = makeStateMachine()
         _ = stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
         #expect(stateMachine.sendCommand(part).rejection is InvalidCommandForState)
-
-        #expect(!stateMachine.sendCommand(.append(.beginCatenate(options: .init()))).hasError)
-        #expect(!stateMachine.sendCommand(.append(.catenateURL("url1"))).hasError)
-        #expect(!stateMachine.sendCommand(.append(.endCatenate)).hasError)
-        #expect(!stateMachine.sendCommand(.append(.finish)).hasError)
-        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == Effects(forward: .response))
-        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).hasError)
+        Self.expectFailedConnection(&stateMachine)
     }
 
     @Test(
@@ -1147,10 +1146,7 @@ extension ClientStateMachineTests {
         )
         _ = stateMachine.receiveContinuationRequest(.data("ready"))
         #expect(stateMachine.sendCommand(.append(part)).rejection is InvalidCommandForState)
-
-        #expect(!stateMachine.sendCommand(.append(.messageBytes("0123"))).hasError)
-        #expect(!stateMachine.sendCommand(.append(.endMessage)).hasError)
-        #expect(!stateMachine.sendCommand(.append(.finish)).hasError)
+        Self.expectFailedConnection(&stateMachine)
     }
 
     @Test("an APPEND part after FINISH throws")
@@ -1162,46 +1158,154 @@ extension ClientStateMachineTests {
         _ = stateMachine.sendCommand(.append(.endCatenate))
         _ = stateMachine.sendCommand(.append(.finish))
         #expect(stateMachine.sendCommand(.append(.finish)).rejection is InvalidCommandForState)
-
-        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == Effects(forward: .response))
+        // Input after the fault is dropped.
+        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))).isEmpty)
+        Self.expectFailedConnection(&stateMachine)
     }
 
-    @Test("a rejected tag isn't running: a response for it is unexpected")
-    func responseForRejectedTagIsUnexpected() {
+    // #858: a rejected write is a client bug and fails the connection; was "a rejected tag isn't running".
+    @Test("a rejection fails the connection: the running command's response is dropped")
+    func responseAfterRejectionIsDropped() {
         var stateMachine = makeStateMachine()
         _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop)))
         #expect(
             stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart))).rejection
                 is InvalidCommandForState
         )
-        #expect(
-            stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok))).fault?.error
-                is UnexpectedResponse
-        )
+        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))).isEmpty)
+        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok))).isEmpty)
+        #expect(stateMachine.channelInactive().isEmpty)
     }
 
-    @Test("a part rejected after a rejected IDLE keeps the tolerance for a late DONE")
-    func rejectedPartAfterRejectedIdleKeepsDoneTolerance() {
+    // #858: a rejected write is a client bug and fails the connection; was "keeps the DONE tolerance".
+    @Test("a part rejected after a rejected IDLE fails the connection")
+    func rejectedPartAfterRejectedIdleFailsConnection() {
         var stateMachine = makeStateMachine()
         _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
         _ = stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "no")))))
         #expect(stateMachine.sendCommand(.continuationResponse("r1")).rejection is InvalidCommandForState)
-        #expect(stateMachine.state == .idleRejected)
-
-        #expect(stateMachine.sendCommand(.idleDone) == Effects(completions: [.succeed(nil)]))
-        #expect(stateMachine.state == .expectingNormalResponse)
+        #expect(stateMachine.state == .error)
+        #expect(
+            stateMachine.sendCommand(.idleDone, promise: 1) == Effects(completions: [.fail(1, InvalidClientState())])
+        )
     }
 
+    // #858: a rejected write is a client bug and fails the connection, also when `+` releases it.
     @Test("a part queued behind IDLE and rejected when the confirmation releases it fails the connection")
     func queuedPartRejectedOnContinuationFailsConnection() {
         var stateMachine = makeStateMachine()
-        _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+        let idle = 1
+        let noop = 2
+        let part = CommandStreamPart.tagged(.init(tag: "A2", command: .noop))
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)), promise: idle)
         // Held: IDLE awaits its `+`.
-        #expect(stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).isEmpty)
+        #expect(stateMachine.sendCommand(part, promise: noop).isEmpty)
         #expect(stateMachine.flush().isEmpty)
 
-        #expect(stateMachine.receiveContinuationRequest(Self.idleStarted).fault?.error is InvalidCommandForState)
+        // The `+` is valid, so it is forwarded; then the fault.
+        let error = InvalidCommandForState(part)
+        #expect(
+            stateMachine.receiveContinuationRequest(Self.idleStarted)
+                == Effects(completions: [.fail(noop, error)], forward: .idleStarted, fault: .init(error: error))
+        )
         #expect(stateMachine.state == .error)
+        #expect(stateMachine.channelInactive().isEmpty)
+    }
+
+    @Test("a rejection drops the chunks drained before it and fails their promises, incl. a literal's")
+    func rejectionDropsDrainedChunks() {
+        var stateMachine = makeStateMachine()
+        let login = 1
+        let noop = 2
+        let idle = 3
+        let queued = 4
+        let idlePart = CommandStreamPart.tagged(.init(tag: "A3", command: .idleStart))
+        _ = stateMachine.sendCommand(
+            .tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))),
+            promise: login
+        )
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: noop)
+        _ = stateMachine.sendCommand(idlePart, promise: idle)
+        _ = stateMachine.flush()
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A4", command: .noop)), promise: queued)
+
+        // LOGIN's tail and NOOP are drained, then IDLE is rejected: none of it is written.
+        let error = InvalidCommandForState(idlePart)
+        #expect(
+            stateMachine.receiveContinuationRequest(.data("ok"))
+                == Effects(
+                    completions: [.fail(login, error), .fail(noop, error), .fail(idle, error), .fail(queued, error)],
+                    forward: .continuationRequest,
+                    fault: .init(error: error)
+                )
+        )
+        Self.expectFailedConnection(&stateMachine)
+    }
+
+    @Test("a rejection on write fails the pending literal, its queue and the part")
+    func rejectionOnWriteFailsEverything() {
+        var stateMachine = makeStateMachine()
+        let login = 1
+        let queued = 2
+        let duplicate = 3
+        _ = stateMachine.sendCommand(
+            .tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))),
+            promise: login
+        )
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: queued)
+
+        let error = DuplicateCommandTag(tag: "A2")
+        #expect(
+            stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: duplicate)
+                == Effects(
+                    completions: [.fail(duplicate, error), .fail(login, error), .fail(queued, error)],
+                    fault: .init(error: error, orphanedPromise: login)
+                )
+        )
+        Self.expectFailedConnection(&stateMachine)
+    }
+
+    @Test("a server fault fails the pending literal and every queued part at once")
+    func serverFaultFailsQueue() {
+        var stateMachine = makeStateMachine()
+        let login = 1
+        let queued = 2
+        _ = stateMachine.sendCommand(
+            .tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))),
+            promise: login
+        )
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: queued)
+
+        let error = UnexpectedResponse(kind: .commandCompletionWithUnknownTag(tag: "A9"))
+        #expect(
+            stateMachine.receiveResponse(.tagged(.init(tag: "A9", state: Self.ok)))
+                == Effects(
+                    completions: [.fail(login, error), .fail(queued, error)],
+                    fault: .init(error: error, orphanedPromise: login)
+                )
+        )
+        #expect(stateMachine.channelInactive().isEmpty)
+    }
+
+    @Test("failConnection fails every pending promise, once, without a fault")
+    func failConnectionFailsEverything() {
+        var stateMachine = makeStateMachine()
+        let login = 1
+        let queued = 2
+        _ = stateMachine.sendCommand(
+            .tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))),
+            promise: login
+        )
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: queued)
+
+        let error = UnexpectedChunk()
+        #expect(
+            stateMachine.failConnection(error)
+                == Effects(completions: [.fail(login, error), .fail(queued, error)])
+        )
+        #expect(stateMachine.failConnection(error).isEmpty)
+        #expect(stateMachine.channelInactive().isEmpty)
+        Self.expectFailedConnection(&stateMachine)
     }
 
     /// `.expectingLiteralContinuationRequest` for `A1 LOGIN {2}`, but with `A1` not running.
@@ -1251,22 +1355,100 @@ extension ClientStateMachineTests {
     }
 
     /// The parser never produces `Response.fatal`, so this drives the state machine directly.
-    @Test("a fatal response while a literal awaits `+` hands back the literal's promise")
-    func fatalWhileLiteralPendingHandsBackPromise() {
-        let promise = 1
+    @Test("a fatal response is forwarded and fails every pending promise, without a fault")
+    func fatalTearsDown() {
+        let login = 1
+        let queued = 2
         var stateMachine = makeStateMachine()
         _ = stateMachine.sendCommand(
             .tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))),
-            promise: promise
+            promise: login
         )
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: queued)
 
-        let fatal = stateMachine.receiveResponse(.fatal(.init(text: "Autologout")))
-        #expect(!fatal.hasError)
+        #expect(
+            stateMachine.receiveResponse(.fatal(.init(text: "Autologout")))
+                == Effects(
+                    completions: [.fail(login, InvalidClientState()), .fail(queued, InvalidClientState())],
+                    forward: .response
+                )
+        )
+        #expect(stateMachine.channelInactive().isEmpty)
         #expect(stateMachine.state == .error)
-        withKnownIssue("#858 stage 4: `.fatal` overwrites the literal's context") {
-            let handedBack = fatal.completions + stateMachine.channelInactive().completions
-            #expect(handedBack.contains { $0.promise == promise })
+    }
+
+    /// A state to receive `.fatal` in, and the tokens still pending there.
+    enum FatalSetup: CaseIterable, CustomStringConvertible {
+        case idleWaitingForConfirmation
+        case idling
+        case idleRejected
+        case authenticating
+        case appendingMessageLiteral
+        case appendingMailboxLiteral
+
+        var description: String { "\(self.expectedState)" }
+
+        var expectedState: String {
+            switch self {
+            case .idleWaitingForConfirmation, .idling: "idle"
+            case .idleRejected: "idleRejected"
+            case .authenticating: "authenticating"
+            case .appendingMessageLiteral: "appending"
+            case .appendingMailboxLiteral: "appendingLiteral"
+            }
         }
+
+        /// Drives `stateMachine` here; returns the pending tokens, in the order a teardown fails them.
+        func apply(to stateMachine: inout TestStateMachine) -> [Int] {
+            let idle = CommandStreamPart.tagged(.init(tag: "A1", command: .idleStart))
+            switch self {
+            case .idleWaitingForConfirmation:
+                _ = stateMachine.sendCommand(idle, promise: 1)
+                _ = stateMachine.sendCommand(.idleDone, promise: 2)
+                return [2]
+            case .idling:
+                _ = stateMachine.sendCommand(idle, promise: 1)
+                _ = stateMachine.receiveContinuationRequest(ClientStateMachineTests.idleStarted)
+                return []
+            case .idleRejected:
+                _ = stateMachine.sendCommand(idle, promise: 1)
+                _ = stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "no")))))
+                return []
+            case .authenticating:
+                let authenticate = Command.authenticate(mechanism: .gssAPI, initialResponse: nil)
+                _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: authenticate)), promise: 1)
+                return []
+            case .appendingMessageLiteral:
+                _ = stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)), promise: 1)
+                let message = AppendMessage(options: .init(), data: .init(byteCount: 3))
+                _ = stateMachine.sendCommand(.append(.beginMessage(message: message)), promise: 2)
+                _ = stateMachine.sendCommand(.append(.messageBytes("abc")), promise: 3)
+                return [3]
+            case .appendingMailboxLiteral:
+                _ = stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .init("å"))), promise: 1)
+                let message = AppendMessage(options: .init(), data: .init(byteCount: 3))
+                _ = stateMachine.sendCommand(.append(.beginMessage(message: message)), promise: 2)
+                return [1, 2]
+            }
+        }
+    }
+
+    /// The parser never produces `Response.fatal`, so this drives the state machine directly.
+    @Test(
+        "a fatal response in any state is forwarded and fails what's pending, without a fault",
+        arguments: FatalSetup.allCases
+    )
+    func fatalTearsDownInEveryState(setup: FatalSetup) {
+        var stateMachine = makeStateMachine()
+        let pending = setup.apply(to: &stateMachine)
+        let state = String(describing: stateMachine.state)
+        #expect(state == setup.expectedState || state.hasPrefix(setup.expectedState + "("))
+        #expect(
+            stateMachine.receiveResponse(.fatal(.init(text: "Autologout")))
+                == Effects(completions: pending.map { .fail($0, InvalidClientState()) }, forward: .response)
+        )
+        #expect(stateMachine.state == .error)
+        #expect(stateMachine.channelInactive().isEmpty)
     }
 }
 
@@ -1278,7 +1460,12 @@ extension ClientStateMachineTests {
         let done = InvalidCommandForState(.idleDone)
         #expect(sameError(done, InvalidCommandForState(.idleDone)))
         #expect(!sameError(done, InvalidCommandForState(.continuationResponse("a"))))
-        #expect(!sameError(InvalidCommandForState(.continuationResponse("a")), InvalidCommandForState(.continuationResponse("b"))))
+        #expect(
+            !sameError(
+                InvalidCommandForState(.continuationResponse("a")),
+                InvalidCommandForState(.continuationResponse("b"))
+            )
+        )
         #expect(sameError(InvalidClientState(), InvalidClientState()))
         #expect(!sameError(InvalidClientState(), UnexpectedAppendCommand()))
         #expect(!sameError(done, nil))

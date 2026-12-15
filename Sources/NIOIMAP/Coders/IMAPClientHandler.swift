@@ -17,6 +17,9 @@ import NIOIMAPCore
 import OrderedCollections
 
 /// To be used by a IMAP client implementation.
+///
+/// Close the channel on `errorCaught`: after a fault the handler drops input, and fails later writes
+/// with ``InvalidClientState`` without firing another error.
 public final class IMAPClientHandler: ChannelDuplexHandler {
     /// Should receive a raw buffer in, after any TLS.
     public typealias InboundIn = ByteBuffer
@@ -63,24 +66,29 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
         context.fireChannelInactive()
     }
 
-    /// Thrown from the decoder's receiver to stop decoding after `perform` fired a fault.
-    private struct FaultPerformed: Error {}
+    /// Thrown from the decoder's receiver to stop decoding once the connection failed.
+    private struct ConnectionFailed: Error {}
 
     public func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        // Input after the connection failed is dropped. A decoder that failed rethrows its error.
+        guard !self.state.hasFailed || self.decoder.hasFailed else { return }
         let data = self.unwrapInboundIn(data)
         do {
             try self.decoder.process(buffer: data) { input in
-                let effects = self.receive(input)
-                guard effects.fault == nil else {
-                    self.perform(Self.attachingFaultedPromise(effects), of: input, context: context)
-                    throw FaultPerformed()
+                var effects = self.receive(input)
+                if effects.fault != nil {
+                    effects = Self.attachingFaultedPromise(effects)
                 }
                 self.perform(effects, of: input, context: context)
+                // Keyed on the state, not the effects: a callback run by `perform` may have failed the
+                // connection, e.g. by writing a part the state forbids.
+                guard !self.state.hasFailed else { throw ConnectionFailed() }
             }
-        } catch is FaultPerformed {
+        } catch is ConnectionFailed {
             return
         } catch {
-            // A parser error.
+            // A decoder error: fails what's pending the first time, and is fired on every read.
+            self.perform(self.state.failConnection(error), context: context)
             context.fireErrorCaught(error)
         }
     }
@@ -151,9 +159,6 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
             switch completions[index] {
             case .succeed(let promise):
                 promise?.succeed()
-            case .reject(let promise, let error):
-                context.fireErrorCaught(error)
-                promise?.fail(error)
             case .fail(let promise, let error):
                 promise?.fail(error)
             }
@@ -190,8 +195,8 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
         }
     }
 
-    /// Attaches the promise a fault failed to its ``UnexpectedResponse``, as before faults became
-    /// effects: on the fault and on that promise's failure. Goes with the field's use in #858 stage 4.
+    /// Attaches the pending literal's promise, which a fault failed, to its ``UnexpectedResponse``: on
+    /// the fault and on that promise's failure. Keeps ``UnexpectedResponse/activePromise`` as it was.
     private static func attachingFaultedPromise(_ effects: StateMachine.Effects) -> StateMachine.Effects {
         guard var fault = effects.fault?.error as? UnexpectedResponse, let promise = effects.fault?.orphanedPromise
         else {

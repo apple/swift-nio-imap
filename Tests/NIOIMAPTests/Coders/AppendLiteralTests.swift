@@ -351,11 +351,10 @@ struct AppendLiteralTests {
             return
         }
 
-        // The fault fails the part's promise.
-        let fault = UnexpectedResponse(kind: .appendNotWaitingForTaggedResponse)
+        // Forwarded; the teardown fails the part's promise, without a fault.
         #expect(
             stateMachine.receiveResponse(.fatal(.init(text: "Autologout")))
-                == .init(completions: [.fail(start, fault)], fault: .init(error: fault, orphanedPromise: start))
+                == .init(completions: [.fail(start, InvalidClientState())], forward: .response)
         )
         #expect(stateMachine.state == .error)
 
@@ -363,7 +362,7 @@ struct AppendLiteralTests {
         #expect(
             stateMachine.sendCommand(
                 .append(.beginMessage(message: .init(options: .none, data: .init(byteCount: 5))))
-            ).rejection is InvalidClientState
+            ).error is InvalidClientState
         )
         #expect(stateMachine.channelInactive().isEmpty)
     }

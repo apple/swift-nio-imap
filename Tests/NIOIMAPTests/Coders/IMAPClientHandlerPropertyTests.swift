@@ -25,7 +25,8 @@ import Testing
 // - every write's future completed;
 // - the outbound bytes, parsed with `CommandParser`, are the succeeded parts in write order — so a
 //   succeeded part was written, and a rejected one never was;
-// - nothing is written after a connection fault.
+// - nothing is written after a fault, a rejected write included (#858: a rejected write is a client
+//   bug and fails the connection).
 //
 // The generator plays a mostly well-behaved server: it answers only what is on the wire. At most one
 // sequence in ten carries a deliberate fault.
@@ -44,9 +45,7 @@ struct IMAPClientHandlerPropertyTests {
         arguments: Downstream.allCases
     )
     func randomSequences(downstream: Downstream) {
-        withKnownIssue("#858 write-promise ownership") {
-            Self.check(downstream: downstream)
-        }
+        Self.check(downstream: downstream)
     }
 
     private static var seeds: [UInt64] {
@@ -141,7 +140,7 @@ extension IMAPClientHandlerPropertyTests {
 // MARK: - Pipeline
 
 extension IMAPClientHandlerPropertyTests {
-    /// Errors that reject one part; any other error is a connection fault.
+    /// Errors that reject a part: it never reaches the wire. Every error fired fails the connection.
     static func isRejection(_ error: any Error) -> Bool {
         error is InvalidCommandForState || error is DuplicateCommandTag || error is UnexpectedAppendCommand
             || error is InvalidClientState
@@ -200,7 +199,6 @@ extension IMAPClientHandlerPropertyTests {
         }
 
         func errorCaught(context: ChannelHandlerContext, error: any Error) {
-            guard !IMAPClientHandlerPropertyTests.isRejection(error) else { return }
             self.faults.append(error)
             self.markFault()
         }
