@@ -1476,3 +1476,12 @@ extension ClientStateMachineTests {
         #expect(!sameError(done, nil))
     }
 }
+
+extension ClientStateMachineTests {
+    @Test("InvalidClientState is Hashable and describes itself")
+    func invalidClientStateConformances() {
+        let error: any Hashable & CustomStringConvertible = InvalidClientState()
+        #expect(error.hashValue == InvalidClientState().hashValue)
+        #expect(error.description == "The connection failed.")
+    }
+}

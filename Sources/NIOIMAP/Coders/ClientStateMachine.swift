@@ -19,9 +19,18 @@ import NIOIMAPCore
 ///
 /// The error that failed the connection reaches `errorCaught`, and the write that caused it, if any.
 /// Every other pending or later write fails with this instead, which carries no payload: the original
-/// error may hold credentials or the server's bytes.
-public struct InvalidClientState: Error {
+/// error may hold credentials or the server's bytes. Except:
+/// - If the channel went inactive, pending writes fail with `ChannelError.ioOnClosedChannel`.
+/// - Writes NIO already holds unflushed fail with the error of the channel's close.
+public struct InvalidClientState: Error, Hashable {
     public init() {}
+}
+
+extension InvalidClientState: CustomStringConvertible {
+    /// A fixed message: the error carries nothing else.
+    public var description: String {
+        "The connection failed."
+    }
 }
 
 public struct UnexpectedAppendCommand: Error {
