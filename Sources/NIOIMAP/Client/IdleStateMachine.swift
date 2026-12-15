@@ -71,7 +71,7 @@ extension ClientStateMachine {
 
         func receiveResponse(_ response: Response) throws -> ReceiveResponseResult {
             switch (response, self.state) {
-            case (.untagged, _), (.fetch, _):
+            case (.untagged, _), (.fetch, _), (.fatal, _):
                 return .continueIdling
             case (.tagged(let tagged), .waitingForConfirmation) where tagged.tag == self.tag:
                 return .rejected

@@ -87,12 +87,12 @@ extension ClientStateMachine {
         // 2. The final tagged response.
         mutating func receiveResponse(_ response: Response) throws -> ReceiveResponseResult {
             switch response {
-            case .untagged, .fetch:
+            case .untagged, .fetch, .fatal:
                 return .continueAppending
             case .tagged(let tagged) where tagged.tag != self.tag:
                 // This is the completion for another (previous) command. Ignore.
                 return .continueAppending
-            case .tagged, .fatal, .authenticationChallenge, .idleStarted:
+            case .tagged, .authenticationChallenge, .idleStarted:
                 break
             }
 

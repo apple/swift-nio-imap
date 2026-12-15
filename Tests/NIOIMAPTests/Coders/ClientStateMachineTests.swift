@@ -307,16 +307,22 @@ extension ClientStateMachineTests {
         #expect(stateMachine.state == .error)
     }
 
-    @Test("a fatal response during IDLE is an error")
-    func fatalWhileIdlingIsAnError() {
+    @Test("an untagged BYE during IDLE keeps idling")
+    func byeWhileIdlingKeepsIdling() {
         var stateMachine = makeStateMachine()
         #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
         #expect(throws: Never.self) {
             try stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling")))
         }
 
-        #expect(throws: UnexpectedResponse.self) { try stateMachine.receiveResponse(.fatal(.init(text: "Autologout"))) }
-        #expect(stateMachine.state == .error)
+        // RFC 2177 §3: The server may end IDLE with BYE. Forward it; the server closes the connection.
+        #expect(throws: Never.self) {
+            try stateMachine.receiveResponse(.untagged(.conditionalState(.bye(.init(text: "Autologout")))))
+        }
+        guard case .idle = stateMachine.state else {
+            Issue.record("Should still be idling, not \(stateMachine.state)")
+            return
+        }
     }
 
     @Test(
@@ -624,6 +630,87 @@ extension ClientStateMachineTests {
         #expect(throws: InvalidCommandForState.self) {
             try stateMachine.sendCommand(.idleDone)
         }
+    }
+}
+
+// MARK: - BYE
+
+/// Client states that can receive a BYE.
+enum ByeScenario: CaseIterable, Sendable {
+    case expectingNormalResponse
+    case expectingLiteralContinuationRequest
+    case idleWaitingForConfirmation
+    case idling
+    case idleRejected
+    case authenticating
+    case appending
+    case appendingLiteral
+
+    func makeStateMachine() throws -> ClientStateMachine {
+        var stateMachine = ClientStateMachine(encodingOptions: .fixed(.rfc3501))
+        switch self {
+        case .expectingNormalResponse:
+            break
+        case .expectingLiteralContinuationRequest:
+            _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))))
+        case .idleWaitingForConfirmation:
+            _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+        case .idling:
+            _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+            try stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling")))
+        case .idleRejected:
+            _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+            _ = try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "no")))))
+        case .authenticating:
+            _ = try stateMachine.sendCommand(
+                .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
+            )
+        case .appending:
+            _ = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+        case .appendingLiteral:
+            _ = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .init("å"))))
+        }
+        return stateMachine
+    }
+}
+
+extension ClientStateMachineTests {
+    /// Returns the resulting state and a description of the thrown error, if any.
+    private func outcome(_ scenario: ByeScenario, _ response: Response) throws -> (ClientStateMachine.State, String?) {
+        var stateMachine = try scenario.makeStateMachine()
+        do {
+            _ = try stateMachine.receiveResponse(response)
+            return (stateMachine.state, nil)
+        } catch {
+            return (stateMachine.state, String(describing: error))
+        }
+    }
+
+    /// `.fatal` encodes as `* BYE`, which the parser decodes as an untagged BYE. Both must behave the same.
+    @Test("fatal acts like an untagged BYE", arguments: ByeScenario.allCases)
+    func fatalActsLikeUntaggedBye(scenario: ByeScenario) throws {
+        let text = ResponseText(text: "Autologout")
+        let fatal = try outcome(scenario, .fatal(text))
+        let bye = try outcome(scenario, .untagged(.conditionalState(.bye(text))))
+        #expect(bye.1 == nil)
+        #expect(fatal.0 == bye.0)
+        #expect(fatal.1 == bye.1)
+    }
+
+    /// LOGOUT: The server sends BYE, then the tagged OK (RFC 3501 §6.1.3).
+    @Test(
+        "BYE followed by the LOGOUT completion",
+        arguments: [
+            Response.fatal(.init(text: "Logging out")),
+            .untagged(.conditionalState(.bye(.init(text: "Logging out")))),
+        ]
+    )
+    func byeThenLogoutCompletion(bye: Response) throws {
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .logout)))
+        _ = try stateMachine.receiveResponse(bye)
+        _ = try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "LOGOUT completed")))))
+        #expect(stateMachine.state == .expectingNormalResponse)
     }
 }
 

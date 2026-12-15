@@ -64,9 +64,9 @@ extension ClientStateMachine {
             // the function below.
 
             switch response {
-            case .fetch, .fatal, .idleStarted, .authenticationChallenge:
+            case .fetch, .idleStarted, .authenticationChallenge:
                 throw UnexpectedResponse(kind: .authentication)
-            case .untagged:
+            case .untagged, .fatal:
                 // Ignore
                 break
             case .tagged:

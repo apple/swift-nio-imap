@@ -357,7 +357,7 @@ struct ClientStateMachine {
             // The server may have sent these before we sent the data that
             // moved us into this state.
             switch response {
-            case .untagged, .fetch:
+            case .untagged, .fetch, .fatal:
                 // we expected a normal response and received a normal
                 // response, nothing to see here
                 break
@@ -376,9 +376,6 @@ struct ClientStateMachine {
                         )
                     }
                 }
-            case .fatal:
-                // if the server has sent a fatal then we shouldn't be able to do anything else
-                self.state = .error
             case .authenticationChallenge:
                 // We should be in a substate
                 throw UnexpectedResponse(
