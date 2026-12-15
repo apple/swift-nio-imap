@@ -34,7 +34,8 @@ public enum ResponseOrContinuationRequest: Hashable, Sendable {
 /// Exactly one tagged response is sent for each command, with a tag matching the original command.
 ///
 /// **Special responses** handle authentication challenges (``authenticationChallenge(_:)``),
-/// server-sent `BYE` (``fatal(_:)``), and IDLE extension state (``idleStarted``).
+/// IDLE extension state (``idleStarted``), and `BYE` sent by a server (``fatal(_:)``).
+/// Clients receive `BYE` as an untagged response instead.
 /// ``fetch(_:)`` is specially handled to enable efficient streaming of large messages.
 ///
 /// ### Example
@@ -108,11 +109,13 @@ public enum Response: Hashable, Sendable {
     /// - SeeAlso: ``TaggedResponse``, [RFC 3501 Section 7.1](https://datatracker.ietf.org/doc/html/rfc3501#section-7.1)
     case tagged(TaggedResponse)
 
-    /// A BYE response that a server sends when it closes the connection.
+    /// A BYE response for a server to send when it closes the connection.
     ///
-    /// This case encodes as an untagged `BYE`. The parser never produces it. It decodes `BYE` as
-    /// ``Response/untagged(_:)`` containing ``ResponsePayload/conditionalState(_:)`` with
-    /// ``UntaggedStatus/bye(_:)``. `IMAPClientHandler` treats both forms the same.
+    /// This case encodes as an untagged `BYE`. The parser never produces it, so don't match it
+    /// to detect `BYE` on a client. Instead, match ``Response/untagged(_:)`` containing
+    /// ``ResponsePayload/conditionalState(_:)`` with ``UntaggedStatus/bye(_:)``.
+    ///
+    /// After `BYE`, `IMAPClientHandler` still sends queued commands. Close the channel to stop them.
     ///
     /// ### Example
     ///
