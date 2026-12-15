@@ -753,6 +753,7 @@ extension ClientStateMachine {
     /// on `+`, so it's usually empty.
     private func isQueued(_ tag: Command.Tag) -> Bool {
         guard !self.queuedCommands.isEmpty else { return false }
+        // Linear per tagged response; fine, as the queue is empty except while blocked on `+`.
         return self.queuedCommands.contains { $0.0.tag == tag }
     }
 
