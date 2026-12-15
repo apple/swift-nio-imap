@@ -296,7 +296,8 @@ struct AppendLiteralTests {
         #expect(error.kind == .appendNotWaitingForTaggedResponse)
         #expect(helper.drainOutbound() == "")
 
-        #expect(throws: Never.self) { try helper.channel.close().wait() }
+        // The fault closed the channel.
+        #expect(throws: ChannelError.alreadyClosed) { try helper.channel.close().wait() }
         guard case .failure = helper.outcome(of: begin) else {
             Issue.record("Queued part should fail, not \(String(describing: helper.outcome(of: begin)))")
             return

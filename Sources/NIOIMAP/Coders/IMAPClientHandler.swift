@@ -18,8 +18,9 @@ import OrderedCollections
 
 /// To be used by a IMAP client implementation.
 ///
-/// Close the channel on `errorCaught`: after a fault the handler drops input, and fails later writes
-/// with ``InvalidClientState`` without firing another error.
+/// A fault — a write the protocol state forbids, a server protocol violation, a parse error — fails the
+/// connection: the handler fires the error once, fails every pending write, and closes the channel.
+/// Nothing more is flushed, not even writes handed on before the fault.
 public final class IMAPClientHandler: ChannelDuplexHandler {
     /// Should receive a raw buffer in, after any TLS.
     public typealias InboundIn = ByteBuffer
@@ -88,9 +89,18 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
             return
         } catch {
             // A decoder error: fails what's pending the first time, and is fired on every read.
+            let failure: Failure = self.state.hasFailed ? .repeated : .first
             self.perform(self.state.failConnection(error), context: context)
             context.fireErrorCaught(error)
+            guard failure == .first else { return }
+            self.close(context: context)
         }
+    }
+
+    /// Whether an error is the first to fail the connection.
+    private enum Failure {
+        case first
+        case repeated
     }
 
     public func handlerAdded(context: ChannelHandlerContext) {
@@ -118,6 +128,8 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
 
     public func flush(context: ChannelHandlerContext) {
         self.perform(self.state.flush(), context: context)
+        // After a fault, writes handed on before it must not go out: closing fails them.
+        guard !self.state.hasFailed else { return }
         context.flush()
     }
 
@@ -165,9 +177,18 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
         }
     }
 
+    /// Fires the fault, which the state machine reports once, then closes.
     private func fire(_ fault: StateMachine.Fault?, context: ChannelHandlerContext) {
         guard let fault else { return }
         context.fireErrorCaught(fault.error)
+        self.close(context: context)
+    }
+
+    /// Closes after the connection failed, so that an app ignoring `errorCaught` isn't left with a dead
+    /// connection, and writes NIO holds unflushed fail rather than go out. Re-enters
+    /// `channelInactive`, which finds nothing left to fail.
+    private func close(context: ChannelHandlerContext) {
+        context.close(promise: nil)
     }
 
     private func forward(

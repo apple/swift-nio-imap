@@ -511,7 +511,8 @@ struct ClientStateMachine<P> {
         return self.tearingDown(error, report: .silent)
     }
 
-    /// Whether the connection failed: input is dropped, nothing more is sent.
+    /// Whether the connection failed: input is dropped, nothing more is written, and the handler
+    /// neither flushes nor keeps the channel open.
     var hasFailed: Bool {
         guard case .error = self.state else { return false }
         return true

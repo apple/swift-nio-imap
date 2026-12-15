@@ -23,10 +23,12 @@ import Testing
 // Each seed drives `IMAPClientHandler` on an `EmbeddedChannel` with a deterministic sequence of writes,
 // flushes and server input, then flushes and closes, and checks:
 // - every write's future completed;
+// - a fault closed the channel;
 // - the outbound bytes, parsed with `CommandParser`, are the succeeded parts in write order — so a
 //   succeeded part was written, and a rejected one never was;
-// - nothing is written after a fault, a rejected write included (#858: a rejected write is a client
-//   bug and fails the connection).
+// - nothing is flushed after a fault, a rejected write included (#858: a rejected write is a client
+//   bug and fails the connection), not even a write handed on unflushed before it: the fault closes
+//   the channel.
 //
 // The generator plays a mostly well-behaved server: it answers only what is on the wire. At most one
 // sequence in ten carries a deliberate fault.
@@ -108,7 +110,8 @@ extension IMAPClientHandlerPropertyTests {
         case succeededPartMissing = "a succeeded part is not on the wire"
         case rejectedPartOnWire = "a rejected part is on the wire"
         case unacceptedPartOnWire = "a part on the wire did not succeed"
-        case bytesAfterFault = "bytes written after a connection fault"
+        case bytesAfterFault = "bytes flushed after a connection fault"
+        case openAfterFault = "the channel is open after a fault was fired"
         case harness = "the channel threw"
 
         var description: String { self.rawValue }
@@ -146,7 +149,8 @@ extension IMAPClientHandlerPropertyTests {
             || error is InvalidClientState
     }
 
-    /// At the head of the pipeline: records every write as it leaves the handler, flushed or not.
+    /// At the head of the pipeline: a socket. Holds writes until flushed, then records them as on the
+    /// wire; a close fails those still held, as NIO's sockets do and `EmbeddedChannel` doesn't.
     final class WireTap: ChannelDuplexHandler {
         typealias InboundIn = ByteBuffer
         typealias InboundOut = ByteBuffer
@@ -157,8 +161,10 @@ extension IMAPClientHandlerPropertyTests {
         private static let literalHeaderSuffix = "}\r\n"
 
         let downstream: Downstream
+        /// Flushed bytes: what the server received.
         private(set) var bytes = ByteBuffer()
         private(set) var writes: [String] = []
+        private var unflushed: [(ByteBuffer, EventLoopPromise<Void>?)] = []
 
         init(downstream: Downstream) {
             self.downstream = downstream
@@ -166,12 +172,30 @@ extension IMAPClientHandlerPropertyTests {
 
         func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
             let buffer = self.unwrapOutboundIn(data)
-            self.bytes.writeImmutableBuffer(buffer)
-            let string = String(buffer: buffer)
-            self.writes.append(string)
-            context.write(data, promise: promise)
-            guard self.downstream == .reentrantContinuation, string.hasSuffix(Self.literalHeaderSuffix) else { return }
+            self.unflushed.append((buffer, promise))
+            guard self.downstream == .reentrantContinuation, String(buffer: buffer).hasSuffix(Self.literalHeaderSuffix)
+            else { return }
             context.fireChannelRead(self.wrapInboundOut(ByteBuffer(string: Self.continuation)))
+        }
+
+        func flush(context: ChannelHandlerContext) {
+            let flushed = self.unflushed
+            self.unflushed.removeAll()
+            for (buffer, promise) in flushed {
+                self.bytes.writeImmutableBuffer(buffer)
+                self.writes.append(String(buffer: buffer))
+                context.write(self.wrapOutboundOut(buffer), promise: promise)
+            }
+            context.flush()
+        }
+
+        func close(context: ChannelHandlerContext, mode: CloseMode, promise: EventLoopPromise<Void>?) {
+            let failed = self.unflushed
+            self.unflushed.removeAll()
+            for (_, promise) in failed {
+                promise?.fail(ChannelError.ioOnClosedChannel)
+            }
+            context.close(mode: mode, promise: promise)
         }
     }
 
@@ -284,6 +308,8 @@ extension IMAPClientHandlerPropertyTests {
             self.generator = Generator(seed: seed, downstream: downstream, opCount: opCount)
             self.opCount = opCount
             try! self.channel.pipeline.syncOperations.addHandlers([self.tap, self.handler, self.recorder])
+            // Connected, so that `isActive` tells whether the handler closed it.
+            try! self.channel.connect(to: SocketAddress(ipAddress: "127.0.0.1", port: 0)).wait()
         }
 
         func execute() -> Report {
@@ -293,8 +319,13 @@ extension IMAPClientHandlerPropertyTests {
                 self.perform(op, step: step)
                 self.states.insert(self.stateName)
             }
+            if !self.recorder.faults.isEmpty, self.channel.isActive {
+                self.violations.append(Violation(invariant: .openAfterFault, detail: "\(self.recorder.faults)"))
+            }
             self.channel.flush()
-            self.harness { try self.channel.close().wait() }
+            if self.channel.isActive {
+                self.harness { try self.channel.close().wait() }
+            }
             self.checkInvariants()
             return Report(
                 ops: self.annotatedOps,

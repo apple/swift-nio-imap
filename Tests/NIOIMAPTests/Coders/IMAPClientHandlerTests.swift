@@ -1604,7 +1604,8 @@ extension IMAPClientHandlerTests {
                 // Flushes below the handler: `EmbeddedChannel`'s close leaves unflushed writes pending,
                 // and their leaked promises trap. Flushed, they are left over and fail the check instead.
                 try self.channel.pipeline.syncOperations.context(handler: self.clientHandler).flush()
-                isClean = try self.channel.finish().isClean
+                // A fault closed it already.
+                isClean = try self.channel.finish(acceptAlreadyClosed: true).isClean
             }
             #expect(isClean == true, sourceLocation: sourceLocation)
         }

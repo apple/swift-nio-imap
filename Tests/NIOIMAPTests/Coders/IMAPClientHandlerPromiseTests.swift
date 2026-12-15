@@ -17,6 +17,14 @@ import NIO
 @testable import NIOIMAPCore
 import Testing
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
 // Every write promise completes exactly once, and with the right outcome (#858).
 //
 // One failure class: any fault fails the connection. A rejected write is a client bug (#858: a rejected
@@ -34,6 +42,11 @@ struct IMAPClientHandlerPromiseTests {
     private static func login(_ tag: Command.Tag) -> CommandStreamPart {
         .tagged(.init(tag: tag, command: .login(username: "å", password: "hey")))
     }
+
+    /// `A1 LOGIN "user" "secret"`: one chunk, no literal.
+    private static let secretLogin: CommandStreamPart = .tagged(
+        .init(tag: "A1", command: .login(username: "user", password: "secret"))
+    )
 
     private static let loginHead = "A1 LOGIN {2}\r\n"
     private static let loginTail = "å \"hey\"\r\n"
@@ -415,6 +428,72 @@ struct IMAPClientHandlerPromiseTests {
         #expect(errors.errors.first is InvalidCommandForState)
         session.finish([a1])
     }
+
+    // MARK: Closing on a fault
+
+    @Test("a fault closes the channel; a write handed on unflushed before it is never flushed")
+    func faultClosesChannel() {
+        let session = Session()
+        let errors = ErrorRecorder()
+        #expect(throws: Never.self) { try session.channel.pipeline.syncOperations.addHandler(errors) }
+        let login = session.write(Self.secretLogin, .noFlush)
+
+        session.read("A9 OK x\r\n")
+        #expect(errors.errors.count == 1)
+        #expect(!session.channel.isActive)
+        session.flush()
+        session.expectWire([])
+        // `EmbeddedChannel` never fails a write pending at close; a socket does, see `faultOnSocket`.
+        session.expectPending(login)
+    }
+
+    @Test("a fault on a socket fails a write handed on unflushed before it; nothing reaches the peer")
+    func faultOnSocket() throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { try? group.syncShutdownGracefully() }
+        let socket = try PipeSocket(group: group)
+        defer { socket.closePeer() }
+        let channel = socket.channel
+
+        let login = try channel.eventLoop.submit {
+            try channel.pipeline.syncOperations.addHandler(IMAPClientHandler())
+            return channel.write(IMAPClientHandler.Message.part(Self.secretLogin))
+        }.wait()
+        try channel.eventLoop.submit {
+            channel.pipeline.syncOperations.fireChannelRead(NIOAny(ByteBuffer(string: "A9 OK x\r\n")))
+            channel.flush()
+        }.wait()
+
+        guard !channel.isActive else {
+            Issue.record("Channel still active")
+            channel.close(promise: nil)
+            return
+        }
+        #expect(throws: ChannelError.ioOnClosedChannel) { try login.wait() }
+        // Closed: the peer reads EOF, not the LOGIN.
+        #expect(socket.readFromPeer() == [])
+    }
+
+    @Test("a parse error closes the channel")
+    func parseErrorClosesChannel() {
+        let session = Session()
+        session.read(")(\r\n", failingWith: IMAPDecoderError.self)
+        #expect(!session.channel.isActive)
+    }
+
+    @Test("a handler that closes on `errorCaught` too is harmless")
+    func closeOnErrorCaughtIsHarmless() {
+        let session = Session()
+        let errors = ErrorRecorder(closing: .close)
+        #expect(throws: Never.self) { try session.channel.pipeline.syncOperations.addHandler(errors) }
+        let a1 = session.write(Self.login("A1"))
+        session.expectWire([Self.loginHead])
+
+        session.read("A9 OK x\r\n")
+        #expect(errors.errors.count == 1)
+        #expect(!session.channel.isActive)
+        session.finish([a1])
+    }
 }
 
 // MARK: - Session
@@ -429,6 +508,13 @@ extension IMAPClientHandlerPromiseTests {
     /// An `IMAPClientHandler` on an `EmbeddedChannel`, driven one write or read at a time.
     struct Session {
         let channel = EmbeddedChannel(handler: IMAPClientHandler())
+
+        /// Connected, so that `isActive` tells whether the handler closed it.
+        init() {
+            #expect(throws: Never.self) {
+                try self.channel.connect(to: SocketAddress(ipAddress: "127.0.0.1", port: 0)).wait()
+            }
+        }
 
         func write(_ part: CommandStreamPart, _ mode: FlushMode = .flush) -> EventLoopFuture<Void> {
             let message = IMAPClientHandler.Message.part(part)
@@ -565,6 +651,8 @@ extension IMAPClientHandlerPromiseTests {
             self.expectForwarded([], sourceLocation: sourceLocation)
             #expect(throws: Never.self, sourceLocation: sourceLocation) {
                 try self.channel.throwIfErrorCaught()
+                // A fault closed it already.
+                guard self.channel.isActive else { return }
                 try self.channel.close().wait()
             }
             for (index, future) in futures.enumerated() where self.outcome(of: future) == nil {
@@ -600,7 +688,19 @@ private final class ErrorRecorder: ChannelInboundHandler {
     typealias InboundIn = Response
     typealias InboundOut = Response
 
+    /// What to do on `errorCaught`, besides recording it.
+    enum Reaction {
+        case none
+        /// Close the channel, as many apps do.
+        case close
+    }
+
+    private let reaction: Reaction
     private(set) var errors: [any Error] = []
+
+    init(closing reaction: Reaction = .none) {
+        self.reaction = reaction
+    }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         context.fireChannelRead(data)
@@ -608,6 +708,47 @@ private final class ErrorRecorder: ChannelInboundHandler {
 
     func errorCaught(context: ChannelHandlerContext, error: any Error) {
         self.errors.append(error)
+        guard self.reaction == .close else { return }
+        context.close(promise: nil)
+    }
+}
+
+/// A channel over a pair of pipes: real socket semantics — a close fails writes still pending — and a
+/// peer end to read what reached it.
+private struct PipeSocket {
+    let channel: any Channel
+    /// The read end of the channel's output.
+    private let peer: CInt
+
+    init(group: any EventLoopGroup) throws {
+        var input: [CInt] = [0, 0]
+        var output: [CInt] = [0, 0]
+        guard pipe(&input) == 0, pipe(&output) == 0 else { throw IOError(errnoCode: errno, reason: "pipe") }
+        // The channel owns input's read end and output's write end. Input's write end stays open: the
+        // channel must not see EOF.
+        self.channel = try NIOPipeBootstrap(group: group)
+            .takingOwnershipOfDescriptors(input: input[0], output: output[1])
+            .wait()
+        self.peer = output[0]
+        self.inputWriter = input[1]
+    }
+
+    private let inputWriter: CInt
+
+    /// Reads what the channel wrote, until EOF.
+    func readFromPeer() -> [UInt8] {
+        var bytes: [UInt8] = []
+        var chunk = [UInt8](repeating: 0, count: 1024)
+        while true {
+            let count = chunk.withUnsafeMutableBytes { read(self.peer, $0.baseAddress, $0.count) }
+            guard count > 0 else { return bytes }
+            bytes += chunk.prefix(count)
+        }
+    }
+
+    func closePeer() {
+        close(self.peer)
+        close(self.inputWriter)
     }
 }
 
