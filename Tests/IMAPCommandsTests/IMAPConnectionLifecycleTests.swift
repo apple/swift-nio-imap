@@ -427,6 +427,8 @@ enum IMAPConnectionLifecycleTests {
 
     /// `IMAPClientHandler` closes the channel right after firing a fault, so a write racing it fails
     /// with `ioOnClosedChannel`. Commands must still fail with the fault, not with that.
+    ///
+    /// Smoke only: the race rarely goes the losing way. `CloseReasonTests` pins the decision.
     @Test(.timeLimit(.minutes(3)))
     static func faultIsReportedRatherThanTheCloseItCauses() async throws {
         let answered = LockedBox(false)
