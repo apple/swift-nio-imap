@@ -42,7 +42,7 @@ extension TestUtilities {
     /// The outcome of `future`, or `nil` while it is pending.
     ///
     /// Never blocks: `EmbeddedEventLoop` completes futures synchronously, so `wait()` on a leaked promise
-    /// would hang the whole run instead of failing the test.
+    /// would block the whole run instead of failing the test.
     static func outcome(of future: EventLoopFuture<Void>) -> Result<Void, any Error>? {
         let outcome = NIOLoopBoundBox<Result<Void, any Error>?>(nil, eventLoop: future.eventLoop)
         future.whenComplete { outcome.value = $0 }
