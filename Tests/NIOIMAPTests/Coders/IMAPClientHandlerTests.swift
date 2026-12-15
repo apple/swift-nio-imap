@@ -122,7 +122,7 @@ struct IMAPClientHandlerTests {
         helper.expectOutboundString("x RENAME {2}\r\n")
         helper.writeInbound("+ OK\r\n")
         helper.expectOutboundString("å \"to\"\r\n")
-        #expect(throws: Never.self) { try f.wait() }
+        helper.expectSucceeded(f)
         helper.writeInbound("x OK ok\r\n")
         helper.expectInbound(
             .tagged(
@@ -159,7 +159,7 @@ struct IMAPClientHandlerTests {
         helper.expectOutboundString("å {2}\r\n")
         helper.writeInbound("+ OK\r\n")
         helper.expectOutboundString("ß\r\n")
-        #expect(throws: Never.self) { try f.wait() }
+        helper.expectSucceeded(f)
         helper.writeInbound("x OK ok\r\n")
         helper.expectInbound(
             .tagged(
@@ -206,11 +206,11 @@ struct IMAPClientHandlerTests {
         )
         helper.expectOutboundString("x RENAME {2}\r\n")
         helper.writeInbound("+ OK\r\n")
-        #expect(throws: Never.self) { try f1.wait() }
+        helper.expectSucceeded(f1)
         helper.expectOutboundString("å \"to\"\r\n")
         helper.expectOutboundString("y RENAME \"from\" {2}\r\n")
         helper.writeInbound("+ OK\r\n")
-        #expect(throws: Never.self) { try f2.wait() }
+        helper.expectSucceeded(f2)
         helper.expectOutboundString("ß\r\n")
         helper.writeInbound("x OK ok\r\n")
         helper.expectInbound(
@@ -250,23 +250,23 @@ struct IMAPClientHandlerTests {
 
         helper.expectOutboundString("1 CREATE {2}\r\n")
         helper.writeInbound("+ OK\r\n")
-        #expect(throws: Never.self) { try f1.wait() }
+        helper.expectSucceeded(f1)
         helper.expectOutboundString("å\r\n")
 
         helper.expectOutboundString("2 CREATE {2}\r\n")
         helper.writeInbound("+ OK\r\n")
-        #expect(throws: Never.self) { try f2.wait() }
+        helper.expectSucceeded(f2)
         helper.expectOutboundString("ß\r\n")
 
         helper.expectOutboundString("3 CREATE {3}\r\n")
         helper.writeInbound("+ OK\r\n")
-        #expect(throws: Never.self) { try f3.wait() }
+        helper.expectSucceeded(f3)
         helper.expectOutboundString("∂\r\n")
 
         helper.expectOutboundString("4 CREATE \"a\"\r\n")
-        #expect(throws: Never.self) { try f4.wait() }
+        helper.expectSucceeded(f4)
         helper.expectOutboundString("5 CREATE \"b\"\r\n")
-        #expect(throws: Never.self) { try f5.wait() }
+        helper.expectSucceeded(f5)
 
         helper.writeInbound("1 OK ok\r\n")
         helper.expectInbound(
@@ -482,7 +482,7 @@ struct IMAPClientHandlerTests {
         helper.expectOutboundString("å {2}\r\n")
         helper.writeInbound("+ OK\r\n")
         helper.expectOutboundString("ß\r\n")
-        #expect(throws: Never.self) { try f1.wait() }
+        helper.expectSucceeded(f1)
 
         // Change the encoding options:
         let f2 = helper.writeOutbound(
@@ -496,7 +496,7 @@ struct IMAPClientHandlerTests {
             ),
             wait: false
         )
-        #expect(throws: Never.self) { try f2.wait() }
+        helper.expectSucceeded(f2)
 
         // now we should have literal+ turned on
         let f3 = helper.writeOutbound(
@@ -504,7 +504,7 @@ struct IMAPClientHandlerTests {
             wait: false
         )
         helper.expectOutboundString("A3 LOGIN {2+}\r\nå {2+}\r\nß\r\n")
-        #expect(throws: Never.self) { try f3.wait() }
+        helper.expectSucceeded(f3)
     }
 
     @Test("can change encoding automatically")
@@ -523,7 +523,7 @@ struct IMAPClientHandlerTests {
         helper.expectOutboundString("å {2}\r\n")
         helper.writeInbound("+ OK\r\n")
         helper.expectOutboundString("ß\r\n")
-        #expect(throws: Never.self) { try f1.wait() }
+        helper.expectSucceeded(f1)
 
         // send some capabilities
         helper.writeInbound("A1 OK [CAPABILITY IMAP4 LITERAL+]\r\n")
@@ -537,7 +537,7 @@ struct IMAPClientHandlerTests {
             wait: false
         )
         helper.expectOutboundString("A3 LOGIN {2+}\r\nå {2+}\r\nß\r\n")
-        #expect(throws: Never.self) { try f3.wait() }
+        helper.expectSucceeded(f3)
     }
 
     @Test("continuation requests as user events")
@@ -599,10 +599,10 @@ struct IMAPClientHandlerTests {
         helper.writeOutbound(.tagged(.init(tag: "A1", command: .login(username: "å", password: "ß"))), wait: false)
         helper.expectOutboundString("A1 LOGIN {2}\r\n")
         helper.writeInbound("+ 1\r\n")
-        #expect(throws: Never.self) { try eventExpectation1.futureResult.wait() }
+        helper.expectSucceeded(eventExpectation1.futureResult)
         helper.expectOutboundString("å {2}\r\n")
         helper.writeInbound("+ 2\r\n")
-        #expect(throws: Never.self) { try eventExpectation2.futureResult.wait() }
+        helper.expectSucceeded(eventExpectation2.futureResult)
         helper.expectOutboundString("ß\r\n")
         helper.writeInbound("A1 OK\r\n")
         helper.expectInbound(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "")))))
@@ -611,7 +611,7 @@ struct IMAPClientHandlerTests {
         helper.writeOutbound(.tagged(.init(tag: "A2", command: .idleStart)), wait: false)
         helper.expectOutboundString("A2 IDLE\r\n")
         helper.writeInbound("+ 3\r\n")
-        #expect(throws: Never.self) { try eventExpectation3.futureResult.wait() }
+        helper.expectSucceeded(eventExpectation3.futureResult)
         helper.expectInbound(.idleStarted)
         helper.writeOutbound(.idleDone)
         helper.expectOutboundString("DONE\r\n")
@@ -946,13 +946,9 @@ struct IMAPClientHandlerTests {
         helper.expectOutboundString("A1 LOGIN {2}\r\n")
         helper.channel.pipeline.fireChannelInactive()
 
-        #expect(throws: ChannelError.self) {
-            try p1.wait()
-        }
+        helper.expectFailed(p1, with: ChannelError.self)
 
-        #expect(throws: ChannelError.self) {
-            try p2.wait()
-        }
+        helper.expectFailed(p2, with: ChannelError.self)
     }
 
     @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, *)
@@ -1124,7 +1120,7 @@ struct IMAPClientHandlerTests {
             wait: false
         )
         helper.expectOutboundString(" {5}\r\n")
-        #expect(throws: Never.self) { try literalPromise.wait() }
+        helper.expectSucceeded(literalPromise)
 
         let p1 = helper.writeOutbound(.append(.messageBytes("0")), wait: false)
         helper.expectNoOutboundString()
@@ -1152,13 +1148,13 @@ struct IMAPClientHandlerTests {
         helper.expectOutboundString("\r\n")
 
         // make sure all the promises are succeeded
-        #expect(throws: Never.self) { try p1.wait() }
-        #expect(throws: Never.self) { try p2.wait() }
-        #expect(throws: Never.self) { try p3.wait() }
-        #expect(throws: Never.self) { try p4.wait() }
-        #expect(throws: Never.self) { try p5.wait() }
-        #expect(throws: Never.self) { try p6.wait() }
-        #expect(throws: Never.self) { try p7.wait() }
+        helper.expectSucceeded(p1)
+        helper.expectSucceeded(p2)
+        helper.expectSucceeded(p3)
+        helper.expectSucceeded(p4)
+        helper.expectSucceeded(p5)
+        helper.expectSucceeded(p6)
+        helper.expectSucceeded(p7)
     }
 
     @Test("promise is not leaked on unexpected response")
@@ -1179,9 +1175,7 @@ struct IMAPClientHandlerTests {
         #expect(throws: (any Error).self) {
             try helper.channel.writeInbound(ByteBuffer("A1 OK\r\n"))
         }
-        #expect(throws: (any Error).self) {
-            try promise.wait()
-        }
+        helper.expectFailed(promise, with: UnexpectedResponse.self)
     }
 
     @Test("handles responses split between CR and LF")
@@ -1683,25 +1677,21 @@ extension IMAPClientHandlerTests.Helper {
         return result
     }
 
-    /// The outcome of a write, or `nil` while it is pending.
-    ///
-    /// `EmbeddedChannel` completes writes synchronously, so there is nothing to wait for: a write
-    /// still pending here would block `wait()` forever instead of failing the test.
+    /// The outcome of a write, or `nil` while it is pending; see ``TestUtilities/outcome(of:)``.
     func outcome(of future: EventLoopFuture<Void>) -> Result<Void, any Error>? {
-        let outcome = NIOLoopBoundBox<Result<Void, any Error>?>(nil, eventLoop: self.channel.eventLoop)
-        future.whenComplete { outcome.value = $0 }
-        return outcome.value
+        TestUtilities.outcome(of: future)
     }
 
     func expectSucceeded(_ future: EventLoopFuture<Void>, sourceLocation: SourceLocation = #_sourceLocation) {
-        switch self.outcome(of: future) {
-        case .success:
-            break
-        case .failure(let error):
-            Issue.record(error, "Write failed", sourceLocation: sourceLocation)
-        case nil:
-            Issue.record("Write is still pending", sourceLocation: sourceLocation)
-        }
+        TestUtilities.expectSucceeded(future, sourceLocation: sourceLocation)
+    }
+
+    func expectFailed<E: Error>(
+        _ future: EventLoopFuture<Void>,
+        with type: E.Type,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        TestUtilities.expectFailed(future, with: type, sourceLocation: sourceLocation)
     }
 
     func buffer(string: String) -> ByteBuffer {
