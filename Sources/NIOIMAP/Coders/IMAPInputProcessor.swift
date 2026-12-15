@@ -126,7 +126,7 @@ internal final class IMAPInputProcessor<Decoder: IMAPMessageDecoder> {
         }
     }
 
-    /// Whether an error was final: every later call throws it.
+    /// Whether decoding failed. Every later `process` call rethrows the error.
     internal var hasFailed: Bool {
         self.failure != nil
     }

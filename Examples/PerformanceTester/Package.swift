@@ -118,7 +118,7 @@ if baselinePath == nil {
                 .plugin(name: "BenchmarkPlugin", package: "benchmark")
             ]
         ),
-        // `IMAPClientHandler` on an `EmbeddedChannel`: state machine, promises and pipeline around the
+        // `IMAPClientHandler` on an `EmbeddedChannel`: state machine, promises, and pipeline around the
         // encoder and parser.
         .executableTarget(
             name: "IMAPHandler",

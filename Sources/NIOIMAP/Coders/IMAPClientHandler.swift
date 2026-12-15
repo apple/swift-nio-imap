@@ -19,8 +19,8 @@ import OrderedCollections
 /// To be used by a IMAP client implementation.
 ///
 /// A fault — a write the protocol state forbids, a server protocol violation, a parse error — fails the
-/// connection: the handler fires the error once, fails every pending write, and closes the channel.
-/// Nothing more is flushed, not even writes handed on before the fault.
+/// connection: the handler fires the error, fails every pending write (see ``InvalidClientState``), and
+/// closes the channel. Nothing more is flushed, not even writes handed on before the fault.
 ///
 /// Pending writes don't fail in write order: those the handler still holds fail first, on the fault;
 /// older ones it handed on unflushed fail later, when the channel closes.
@@ -136,7 +136,7 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
 
     public func flush(context: ChannelHandlerContext) {
         self.perform(self.state.flush(), context: context)
-        // After a fault, writes handed on before it must not go out: closing fails them.
+        // Once the connection failed, writes handed on before must not go out: closing fails them.
         guard !self.state.hasFailed else { return }
         context.flush()
     }
@@ -230,9 +230,9 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
         }
     }
 
-    /// Attaches the pending literal's promise, which a fault failed, to the fired
-    /// ``UnexpectedResponse``, as ``UnexpectedResponse/activePromise`` always was. Not to the error the
-    /// promise fails with: that would be a cycle, future → error → promise → future.
+    /// Sets the fired ``UnexpectedResponse``'s ``UnexpectedResponse/activePromise`` to the pending
+    /// literal's promise, which the fault failed. Not on the error the promise fails with:
+    /// that would form a cycle, promise → future → error → promise.
     private static func attachingFaultedPromise(_ effects: StateMachine.Effects) -> StateMachine.Effects {
         guard var fault = effects.fault?.error as? UnexpectedResponse, let promise = effects.fault?.orphanedPromise
         else {

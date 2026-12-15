@@ -20,7 +20,7 @@ import Testing
 
 // Randomized promise conservation for `ClientStateMachine` (#858), with `Int` tokens.
 //
-// Each seed feeds the state machine a deterministic sequence of writes, flushes and server input, then
+// Each seed feeds the state machine a deterministic sequence of writes, flushes, and server input, then
 // flushes and `channelInactive`, and checks over every `Effects` returned:
 // - every token completes exactly once (a write that succeeds it, `.succeed`, `.fail`);
 // - no chunk carries a token after it completed: completion follows its last chunk;
@@ -165,7 +165,8 @@ extension ClientStateMachinePropertyTests {
         case untagged
     }
 
-    /// Deliberate faults, picked at `faultPerMille`: client bugs (rejections) and server violations.
+    /// Deliberate misuse, picked at `faultPerMille`: client bugs (rejections), server violations, and
+    /// `.fatal`.
     private enum Misuse: CaseIterable {
         case strayDone
         case strayAuthenticationResponse
@@ -199,9 +200,9 @@ extension ClientStateMachinePropertyTests {
         private var nextTag = 1
         private var parts: [Int: CommandStreamPart] = [:]
         private var outcomes: [Int: Outcome] = [:]
-        /// Tokens a chunk of which was emitted.
+        /// Tokens with an emitted chunk.
         private var emitted: Set<Int> = []
-        /// Tokens issued before the fault; `nil` while there's none.
+        /// Tokens issued before the connection failed; `nil` while it hasn't.
         private var issuedAtFault: Int? {
             didSet {
                 guard oldValue == nil else { return }

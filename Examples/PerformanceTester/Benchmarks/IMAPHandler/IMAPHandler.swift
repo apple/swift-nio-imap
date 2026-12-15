@@ -17,7 +17,7 @@ import IMAPCorpus
 import NIO
 import NIOIMAP
 
-// `IMAPClientHandler` on an `EmbeddedChannel`: the state machine, promise handling and pipeline hops
+// `IMAPClientHandler` on an `EmbeddedChannel`: the state machine, promise handling, and pipeline hops
 // around the encoder and parser that the other targets measure on their own. Baseline for #858.
 //
 // One channel per case, reused across iterations, so the numbers are steady state. Only the handler's

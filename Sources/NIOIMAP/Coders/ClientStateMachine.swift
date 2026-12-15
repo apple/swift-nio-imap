@@ -15,19 +15,19 @@
 import NIO
 import NIOIMAPCore
 
-/// A write that can't complete because the connection failed.
+/// The error a write fails with because the connection failed.
 ///
-/// The error that failed the connection reaches `errorCaught`, and the write that caused it, if any.
-/// Every other pending or later write fails with this instead, which carries no payload: the original
-/// error may hold credentials or the server's bytes. Except:
-/// - If the channel went inactive, pending writes fail with `ChannelError.ioOnClosedChannel`.
-/// - Writes NIO already holds unflushed fail with the error of the channel's close.
+/// The error that failed the connection reaches `errorCaught`, and the write it concerns, if any.
+/// Every other pending or later write fails with this payload-free error instead: the original may
+/// hold credentials or the server's bytes. Exceptions:
+/// - When the channel goes inactive, pending writes fail with `ChannelError.ioOnClosedChannel`.
+/// - Writes already handed to NIO unflushed fail with the error the channel's close gives them.
 public struct InvalidClientState: Error, Hashable {
     public init() {}
 }
 
 extension InvalidClientState: CustomStringConvertible {
-    /// A fixed message: the error carries nothing else.
+    /// A fixed message; the error has no payload.
     public var description: String {
         "The connection failed."
     }
@@ -57,7 +57,7 @@ public struct UnexpectedResponse: Error {
         case appendWithPendingContinuation
         case expectingLiteralContinuationRequest
         case taggedWhileExpectingContinuationRequest
-        @available(*, deprecated, message: "No longer produced: input after the connection failed is dropped.")
+        @available(*, deprecated, message: "No longer produced: the handler drops input after the connection fails.")
         case errorState
         case authenticationChallenge
         case idleWaitingForConfirmation
@@ -135,8 +135,8 @@ struct OutgoingChunk<P> {
 
 extension OutgoingChunk: Equatable where P: Equatable {}
 
-/// Namespace for the per-command state machines nested in ``ClientStateMachine``'s state. Outside it
-/// because they don't depend on its promise token.
+/// Namespace for the per-command state machines in ``ClientStateMachine``'s state. Outside it because
+/// they don't depend on its promise token.
 enum ClientSubstates {}
 
 /// The client's protocol logic: which command parts may go out when, and what the server's input
@@ -154,22 +154,23 @@ enum ClientSubstates {}
 ///     2. flush        read paths only, if anything was written
 ///     3. completions  succeed / fail promises
 ///     4. forward      the response or continuation request just read
-///     5. fault        fired once; decoding stops
+///     5. fault        fired, then the channel closes
 /// ```
 ///
 /// The state machine owns every promise from `sendCommand` until an effect completes it, exactly once.
-/// Parts wait in one queue, in write order; ``drain(_:into:)`` is the only way out of it:
+/// Parts wait in one queue, in write order. ``drain(_:into:)`` is the only way out of it, and stops
+/// at a part awaiting `+`:
 ///
 /// ```
-///   sendCommand ──▶ queue ──drain(.all)───────▶ writes
-///   flush, `+`, response ──drain(.flushed)──▶ (up to the flush mark; stops while waiting for `+`)
+///   sendCommand ──▶ queue ──drain(.all)──────────────────────────▶ writes
+///   flush, `+`, response ──drain(.flushed): up to the flush mark──▶ writes
 /// ```
 ///
 /// Any failure fails the connection: a part the state forbids (a client bug), a server protocol
 /// violation, a parse error, `.fatal`, the channel closing. The teardown fails every promise still
-/// owned (the pending literal's, the queue's, those of chunks collected but not yet emitted, which are
-/// dropped), moves to `.error`, and reports the fault once. After that, input is dropped and writes
-/// fail with ``InvalidClientState``.
+/// owned (the pending literal's, the queue's, and those of chunks collected but not yet returned,
+/// which are dropped), moves to `.error`, and reports a fault at most once. After that, input is
+/// dropped and writes fail with ``InvalidClientState``.
 ///
 /// Entry points commit all state before returning: callbacks the handler runs while performing may
 /// re-enter them. Writes come first so that anything written from a callback goes out after them.
@@ -195,7 +196,7 @@ struct ClientStateMachine<P> {
         var completions: [Completion] = []
         /// What to forward of the input just fed in; the handler holds the payload.
         var forward: Forward = .none
-        /// A connection fault, fired once after everything else.
+        /// A connection fault, fired last. At most one per connection.
         var fault: Fault? = nil
     }
 
@@ -211,13 +212,13 @@ struct ClientStateMachine<P> {
     enum Completion {
         /// The part has nothing left to do on the wire, e.g. `DONE` for an `IDLE` the server rejected.
         case succeed(P?)
-        /// The part is torn down with the connection. The fault, if any, is fired once, separately.
+        /// The connection failed. Any fault fires separately, once.
         case fail(P?, any Error)
     }
 
     /// How far ``drain(_:into:)`` dequeues.
     enum DrainLimit {
-        /// Up to the mark `flush()` set.
+        /// Up to the mark `flush()` set, plus a `DONE` absorbed for a rejected IDLE.
         case flushed
         /// Everything: `sendCommand` writes in write order, unflushed; the channel flushes later.
         case all
@@ -354,7 +355,7 @@ struct ClientStateMachine<P> {
     }
 
     /// Tells the state machine that a continuation request has been received from the network. Its
-    /// effects write what the request released.
+    /// effects write the parts the request released.
     mutating func receiveContinuationRequest(_ req: ContinuationRequest) -> Effects {
         guard !self.hasFailed else { return Effects() }
         do {
@@ -479,15 +480,16 @@ struct ClientStateMachine<P> {
         return effects
     }
 
-    /// Tells the state machine that the client would like to send a command. Its effects write
-    /// everything written so far that can be written, in write order: the handler doesn't flush.
+    /// Tells the state machine that the client would like to send a command. Its effects write every
+    /// queued part that can go out, flushed or not, in write order; the user's flush sends them.
     ///
     /// A part the state forbids, e.g. a duplicate tag, or `DONE` outside IDLE, is a client bug: it fails
-    /// the connection. After that, `promise` fails with ``InvalidClientState`` and nothing is fired.
+    /// the connection. Once the connection failed, `promise` fails with ``InvalidClientState`` and
+    /// nothing fires.
     mutating func sendCommand(_ command: CommandStreamPart, promise: P? = nil) -> Effects {
         guard !self.hasFailed else { return Effects(completions: [.fail(promise, InvalidClientState())]) }
 
-        // Validated before anything is mutated, so that the teardown doesn't see the part twice.
+        // Validated before queueing, so that the teardown doesn't fail the promise twice.
         if let tag = command.tag {
             guard self.activeCommandTags.insert(tag).inserted else {
                 var effects = Effects()
@@ -521,7 +523,7 @@ struct ClientStateMachine<P> {
         return effects
     }
 
-    /// Fails every promise of a write that has not completed yet.
+    /// Fails every promise of a write that hasn't completed yet with `ChannelError.ioOnClosedChannel`.
     mutating func channelInactive() -> Effects {
         guard !self.hasFailed else { return Effects() }
         let error = ChannelError.ioOnClosedChannel
@@ -529,16 +531,16 @@ struct ClientStateMachine<P> {
     }
 
     /// Fails the connection with `error`, e.g. a parse error, which the caller reports. Fails every
-    /// promise of a write that has not completed yet with ``InvalidClientState``: `error` may carry the
-    /// server's bytes. Nothing if the connection failed already.
+    /// promise of a write that hasn't completed yet with ``InvalidClientState``: `error` may carry the
+    /// server's bytes. Does nothing if the connection already failed.
     mutating func failConnection(_ error: any Error) -> Effects {
         guard !self.hasFailed else { return Effects() }
         return self.tearingDown(error, culprit: .none, report: .silent)
     }
 
-    /// Whether the connection failed: the handler drops later input, writes and flushes nothing more,
-    /// and, if the failure was fired, closes the channel. A silent one, `.fatal`, leaves closing to
-    /// the server.
+    /// Whether the connection failed. The handler then drops input, writes and flushes nothing, and,
+    /// if it fired the failure, closes the channel. After `.fatal`, which it doesn't fire, the server
+    /// closes it.
     var hasFailed: Bool {
         guard case .error = self.state else { return false }
         return true
@@ -555,9 +557,9 @@ struct ClientStateMachine<P> {
         return effects
     }
 
-    /// The promise a teardown fails with the fault's error itself, which may carry credentials, e.g. a
-    /// rejected `AUTHENTICATE` response, or the server's bytes, e.g. a parse error. Every other promise
-    /// fails with a payload-free error.
+    /// The promise a teardown fails with the error itself. Every other promise fails with a payload-free
+    /// error: the error may carry credentials, e.g. a rejected `AUTHENTICATE` response, or the server's
+    /// bytes, e.g. a parse error.
     private enum Culprit {
         /// The rejected part's, held by no one else.
         case rejected(P?)
@@ -569,10 +571,10 @@ struct ClientStateMachine<P> {
 
     /// Fails the connection with `error`, completing every promise still owned exactly once:
     ///
-    /// - the chunks `effects` collected are dropped, not written: their promises fail. Each completes
-    ///   its promise: a chunk that doesn't waits for `+`, which ends the drain before any rejection;
-    /// - the rejected part's, if `culprit` is one;
-    /// - the pending literal's context, and every queued part.
+    /// - the chunks collected in `effects`, which are dropped, not written. Each would have completed
+    ///   its promise: a chunk awaiting `+` ends the drain, so no rejection follows it.
+    /// - the rejected part's, if `culprit` is one.
+    /// - the pending literal's, and every queued part's.
     ///
     /// The culprit's fails with `error`, every other one with `bystanderError`. `effects` keeps its other
     /// completions (an absorbed `DONE` did succeed) and what it forwards.
@@ -663,7 +665,7 @@ extension ClientStateMachine {
         let (next, nextStep) = context.nextChunk()
         let chunk = self.handOutAppendChunk(next, nextStep, context: context, append: appendingStateMachine)
         var effects = Effects(writes: [chunk], forward: .continuationRequest)
-        // Unless another literal in the same part waits for `+`.
+        // Sends what follows, unless another literal in the part awaits `+`.
         self.drain(.flushed, into: &effects)
         return effects
     }
@@ -677,7 +679,7 @@ extension ClientStateMachine {
         let chunk = context.nextChunk().chunk
         var effects = Effects(writes: [chunk], forward: .continuationRequest)
         guard chunk.shouldSucceedPromise else {
-            // The next literal.
+            // Another literal follows: wait for its `+`.
             self.state = .expectingLiteralContinuationRequest(context)
             return effects
         }
@@ -727,10 +729,10 @@ extension ClientStateMachine {
 
 extension ClientStateMachine {
     /// Sends queued parts, oldest first, up to `limit`, until one waits for `+`. The only way out of the
-    /// queue, so every part dequeued either is written, absorbed, or fails the connection.
+    /// queue, so every part dequeued is written, absorbed, or fails the connection.
     ///
     /// A part the state forbids is a client bug: the teardown drops the writes collected in `effects`
-    /// and fails their promises with everything else. Known and accepted: a part valid in the current
+    /// and fails their promises along with all others. Known and accepted: a part valid in the current
     /// state may belong to another command, e.g. a late `DONE` for a rejected IDLE ends a newer IDLE.
     private mutating func drain(_ limit: DrainLimit, into effects: inout Effects) {
         while !self.isWaitingForContinuationRequest, !self.queuedCommands.isEmpty, self.mayDequeue(limit) {
@@ -749,8 +751,7 @@ extension ClientStateMachine {
         }
     }
 
-    /// Whether the command tagged `tag` waits in the queue, unsent. The queue only fills while blocked
-    /// on `+`, so it's usually empty.
+    /// Whether the command tagged `tag` waits in the queue, unsent.
     private func isQueued(_ tag: Command.Tag) -> Bool {
         guard !self.queuedCommands.isEmpty else { return false }
         // Linear per tagged response; fine, as the queue is empty except while blocked on `+`.
@@ -1005,7 +1006,7 @@ extension ClientStateMachine {
         )
         encodeBuffer.writeCommandStream(.append(command))
 
-        // After encoding: it depends on what was catenated before this part.
+        // After encoding, which reads `hasCatenatedAtLeastOneObject` from before this part.
         try appendingStateMachine.sendCommand(.append(command))
         var context = ActiveEncodeContext(buffer: encodeBuffer, promise: promise, tag: appendingStateMachine.tag)
         let (chunk, nextStep) = context.nextChunk()

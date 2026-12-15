@@ -21,18 +21,17 @@ import Testing
 // Randomized handler-level property test for write-promise ownership (#858).
 //
 // Each seed drives `IMAPClientHandler` on an `EmbeddedChannel` with a deterministic sequence of writes,
-// flushes and server input, then flushes and closes, and checks:
+// flushes, and server input, then flushes and closes, and checks:
 // - every write's future completed;
 // - a fault closed the channel;
 // - no tagged response is forwarded for a command not yet sent;
 // - the outbound bytes, parsed with `CommandParser`, are the succeeded parts in write order — so a
 //   succeeded part was written, and a rejected one never was;
-// - nothing is flushed after a fault, a rejected write included (#858: a rejected write is a client
-//   bug and fails the connection), not even a write handed on unflushed before it: the fault closes
-//   the channel.
+// - nothing is flushed after a fault, including a rejected write, not even a write handed on unflushed
+//   before it: the fault closes the channel.
 //
-// The generator plays a mostly well-behaved server: it answers only what is on the wire. At most one
-// sequence in ten carries a deliberate fault.
+// The generator plays a mostly well-behaved server: it answers only what is on the wire. About one
+// sequence in ten carries one deliberate fault.
 //
 //   NIOIMAP_PROPERTY_SEEDS=<n>  run seeds 0..<n
 //   NIOIMAP_PROPERTY_SEED=<s>   replay one seed
@@ -93,8 +92,8 @@ extension IMAPClientHandlerPropertyTests {
     enum Downstream: CaseIterable, CustomStringConvertible {
         /// Records writes; the generator sends every `+`.
         case passive
-        /// Also answers a literal header (`{n}\r\n`) with `+` synchronously from inside `write`, as in
-        /// "protect against reentrancy".
+        /// Also answers a literal header (`{n}\r\n`) with `+` synchronously from inside `write`, as the
+        /// "protect against reentrancy" test does.
         case reentrantContinuation
 
         var description: String {
@@ -204,7 +203,7 @@ extension IMAPClientHandlerPropertyTests {
         }
     }
 
-    /// At the tail: consumes responses, errors and events, so that none is lost to `EmbeddedChannel`
+    /// At the tail: consumes responses, errors, and events, so that none is lost to `EmbeddedChannel`
     /// keeping only the first error.
     final class Recorder: ChannelInboundHandler {
         typealias InboundIn = Response

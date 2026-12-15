@@ -27,13 +27,12 @@ import Musl
 
 // Every write promise completes exactly once, and with the right outcome (#858).
 //
-// One failure class: any fault fails the connection. A rejected write is a client bug (#858: a rejected
-// write is a client bug and fails the connection), a server protocol violation or parse error the
-// server's. Every pending promise fails at once, which is fired once; writes collected but not yet
-// emitted are dropped. Only the rejected part, or the literal the server rejected, fails with the fault;
-// the others fail with `InvalidClientState`, so that the fault's payload — credentials, server bytes —
-// doesn't spread. Later input is dropped; later writes fail with `InvalidClientState`
-// without firing anything.
+// Any fault fails the connection: a rejected write (a client bug), a server protocol violation, or a
+// parse error. The handler fires the fault and closes the channel; every pending promise fails at once,
+// and writes collected but not yet emitted are dropped. Only the rejected part, or the literal the
+// server rejected, fails with the fault; the others fail with `InvalidClientState`, so that the fault's
+// payload — credentials, server bytes — doesn't spread. Later input is dropped; later writes fail with
+// `InvalidClientState` without firing anything.
 //
 // Each test ends with `flush()` + `close()`: `EmbeddedChannel` does not fail pending promises on a bare
 // `fireChannelInactive`. `EmbeddedChannel` keeps only the first `errorCaught`, so reads that fire one
@@ -111,7 +110,7 @@ struct IMAPClientHandlerPromiseTests {
 
         let fired = session.read("A9 OK x\r\n", failingWith: UnexpectedResponse.self)
         #expect(fired?.activePromise?.futureResult === start)
-        // On the promise's own failure it would make a cycle: future → error → promise → future.
+        // On the promise's own error it would form a cycle: promise → future → error → promise.
         let error = session.expectFailed(start, with: UnexpectedResponse.self)
         #expect(error?.kind == .commandCompletionWithUnknownTag(tag: "A9"))
         #expect(error?.activePromise == nil)
@@ -146,7 +145,7 @@ struct IMAPClientHandlerPromiseTests {
         session.expectSucceeded(a1)
         session.expectPending(done)
 
-        // The next write drains everything written so far: DONE is rejected, failing A3 with it.
+        // The next write drains everything written so far: DONE is rejected, and A3, drained with it, fails.
         let a3 = session.write(.tagged(.init(tag: "A3", command: .noop)))
         session.expectCaught(InvalidCommandForState.self)
         session.expectRejected(done, part: .idleDone)
@@ -465,7 +464,8 @@ struct IMAPClientHandlerPromiseTests {
         let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
         session.expectWire([Self.loginHead])
 
-        // `+` drains LOGIN's tail, then the stray response: dropped, failing LOGIN's write with it.
+        // `+` drains LOGIN's tail, then the stray response, which is rejected: the tail is dropped, and
+        // LOGIN's write fails.
         session.read("+ ok\r\n")
         #expect(errors.errors.count == 1)
         #expect((errors.errors.first as? InvalidCommandForState)?.command == secret)
@@ -821,7 +821,7 @@ extension IMAPClientHandlerPromiseTests {
             self.expectForwarded([], sourceLocation: sourceLocation)
             #expect(throws: Never.self, sourceLocation: sourceLocation) {
                 try self.channel.throwIfErrorCaught()
-                // A fault closed it already.
+                // A fault may have closed it already.
                 guard self.channel.isActive else { return }
                 try self.channel.close().wait()
             }

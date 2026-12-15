@@ -1009,7 +1009,7 @@ extension ClientStateMachineTests {
 // The state machine rejects a command part that's invalid for the current state with
 // `InvalidCommandForState` instead of trapping: a proxy forwards parts from untrusted peers. #858: a
 // rejected write is a client bug and fails the connection, whether `sendCommand` rejects the part or a
-// continuation request, response or `flush()` releases it: every pending promise fails, and nothing more
+// continuation request, response, or `flush()` releases it: every pending promise fails, and nothing more
 // is sent.
 extension ClientStateMachineTests {
     private static let ok = TaggedResponse.State.ok(.init(text: "OK"))
@@ -1163,7 +1163,7 @@ extension ClientStateMachineTests {
         Self.expectFailedConnection(&stateMachine)
     }
 
-    // #858: a rejected write is a client bug and fails the connection; was "a rejected tag isn't running".
+    // #858: a rejected write is a client bug and fails the connection.
     @Test("a rejection fails the connection: the running command's response is dropped")
     func responseAfterRejectionIsDropped() {
         var stateMachine = makeStateMachine()
@@ -1177,7 +1177,7 @@ extension ClientStateMachineTests {
         #expect(stateMachine.channelInactive().isEmpty)
     }
 
-    // #858: a rejected write is a client bug and fails the connection; was "keeps the DONE tolerance".
+    // #858: a rejected write is a client bug and fails the connection.
     @Test("a part rejected after a rejected IDLE fails the connection")
     func rejectedPartAfterRejectedIdleFailsConnection() {
         var stateMachine = makeStateMachine()
