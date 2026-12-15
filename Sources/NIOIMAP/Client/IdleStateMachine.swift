@@ -49,20 +49,17 @@ extension ClientStateMachine {
             self.state == .waitingForConfirmation
         }
 
-        // Traps on commands other than DONE, instead of failing the connection; see #858.
-        mutating func sendCommand(_ command: CommandStreamPart) {
-            switch self.state {
-            case .idling:
-                break
-            case .waitingForConfirmation:
-                preconditionFailure("Invalid state: \(self.state)")
+        mutating func sendCommand(_ command: CommandStreamPart) throws {
+            // Before the server's `+`, nothing may be sent: `DONE` has to wait for it.
+            guard self.state == .idling else {
+                throw InvalidCommandForState(command)
             }
 
             switch command {
             case .idleDone:
                 break
             case .tagged, .append, .continuationResponse:
-                preconditionFailure("Invalid command for idle state")
+                throw InvalidCommandForState(command)
             }
         }
 

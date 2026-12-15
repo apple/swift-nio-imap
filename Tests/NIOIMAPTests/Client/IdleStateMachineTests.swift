@@ -20,7 +20,7 @@ import Testing
 
 @Suite struct IdleStateMachineTests {
     @Test("normal workflow untagged")
-    func normalWorkflowUntagged() {
+    func normalWorkflowUntagged() throws {
         var machine = ClientStateMachine.Idle(tag: "A1")
 
         // server confirms idle
@@ -32,11 +32,11 @@ import Testing
         #expect(throws: Never.self) { try machine.receiveResponse(.untagged(.id(["Key3": "Value3"]))) }
 
         // user ends idle
-        machine.sendCommand(.idleDone)
+        try machine.sendCommand(.idleDone)
     }
 
     @Test("normal workflow fetch")
-    func normalWorkflowFetch() {
+    func normalWorkflowFetch() throws {
         var machine = ClientStateMachine.Idle(tag: "A1")
 
         // server confirms idle
@@ -50,11 +50,11 @@ import Testing
         #expect(throws: Never.self) { try machine.receiveResponse(.fetch(.finish)) }
 
         // user ends idle
-        machine.sendCommand(.idleDone)
+        try machine.sendCommand(.idleDone)
     }
 
     @Test("multiple idle confirmations throws error")
-    func multipleIdleConfirmationsThrowsError() {
+    func multipleIdleConfirmationsThrowsError() throws {
         var machine = ClientStateMachine.Idle(tag: "A1")
         #expect(throws: Never.self) { try machine.receiveContinuationRequest(.responseText(.init(text: "OK"))) }
 
@@ -65,10 +65,10 @@ import Testing
     }
 
     @Test("send response after finished throws")
-    func sendResponseAfterFinishedThrows() {
+    func sendResponseAfterFinishedThrows() throws {
         var machine = ClientStateMachine.Idle(tag: "A1")
         #expect(throws: Never.self) { try machine.receiveContinuationRequest(.responseText(.init(text: "OK"))) }
-        machine.sendCommand(.idleDone)
+        try machine.sendCommand(.idleDone)
 
         let badResponse = Response.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "ok"))))
         #expect(throws: UnexpectedResponse.self) {

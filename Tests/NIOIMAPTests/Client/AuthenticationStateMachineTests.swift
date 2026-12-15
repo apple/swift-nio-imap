@@ -18,16 +18,16 @@ import Testing
 
 @Suite struct AuthenticationStateMachineTests {
     @Test("normal workflow")
-    func normalWorkflow() {
+    func normalWorkflow() throws {
         var stateMachine = ClientStateMachine.Authentication()
 
         // send and respond to a couple of challenges
         #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("challenge1")) }
-        stateMachine.sendCommand(.continuationResponse("response1"))
+        try stateMachine.sendCommand(.continuationResponse("response1"))
         #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("challenge2")) }
-        stateMachine.sendCommand(.continuationResponse("response2"))
+        try stateMachine.sendCommand(.continuationResponse("response2"))
         #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("challenge3")) }
-        stateMachine.sendCommand(.continuationResponse("response3"))
+        try stateMachine.sendCommand(.continuationResponse("response3"))
         #expect(stateMachine.state == .waitingForServer)
 
         // finish
@@ -38,12 +38,12 @@ import Testing
     }
 
     @Test("receiving untagged during authentication")
-    func receivingUntaggedDuringAuthentication() {
+    func receivingUntaggedDuringAuthentication() throws {
         var stateMachine = ClientStateMachine.Authentication()
 
         // send and respond to a couple of challenges
         #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("challenge1")) }
-        stateMachine.sendCommand(.continuationResponse("response1"))
+        try stateMachine.sendCommand(.continuationResponse("response1"))
         #expect(throws: Never.self) { try stateMachine.receiveResponse(.untagged(.capabilityData([.imap4rev1]))) }
         #expect(stateMachine.state == .waitingForServer)
 
@@ -55,7 +55,7 @@ import Testing
     }
 
     @Test("duplicate challenge throws")
-    func duplicateChallengeThrows() {
+    func duplicateChallengeThrows() throws {
         var stateMachine = ClientStateMachine.Authentication()
         #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("c1")) }
 

@@ -85,10 +85,11 @@ extension ClientStateMachine {
             self.state = .waitingForChallengeResponse
         }
 
-        mutating func sendCommand(_ command: CommandStreamPart) {
+        mutating func sendCommand(_ command: CommandStreamPart) throws {
             switch self.state {
             case .finished, .waitingForServer:
-                preconditionFailure("Invalid state: \(self.state)")
+                // No challenge to answer, for example a second response before the next challenge.
+                throw InvalidCommandForState(command)
             case .waitingForChallengeResponse:
                 break
             }
@@ -97,7 +98,7 @@ extension ClientStateMachine {
             // is to respond to a challenge
             switch command {
             case .idleDone, .tagged, .append:
-                preconditionFailure("Invalid command when authenticating")
+                throw InvalidCommandForState(command)
             case .continuationResponse:
                 self.state = .waitingForServer
             }
