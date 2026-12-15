@@ -488,6 +488,31 @@ struct IMAPClientHandlerPromiseTests {
         return renderings.contains { rendering in needles.contains { rendering.contains($0) } }
     }
 
+    // MARK: Discarding input on a fault
+
+    @Test("a fault mid-read discards the rest of the read")
+    func faultDiscardsRestOfRead() {
+        let handler = IMAPClientHandler()
+        let session = Session(handler: handler)
+        session.read("A9 OK x\r\n* 1 EXISTS\r\n* 2 EXI", faultingWith: .commandCompletionWithUnknownTag(tag: "A9"))
+        #expect(handler.bufferedInputByteCount == 0)
+    }
+
+    @Test("a fault on write discards a partial response")
+    func writeFaultDiscardsPartialResponse() {
+        let handler = IMAPClientHandler()
+        let session = Session(handler: handler)
+        let a1 = session.write(.tagged(.init(tag: "A1", command: .noop)))
+        session.read("* 1 EXI")
+        #expect(handler.bufferedInputByteCount > 0)
+
+        let duplicate = session.write(.tagged(.init(tag: "A1", command: .noop)))
+        session.expectCaught(DuplicateCommandTag.self)
+        #expect(handler.bufferedInputByteCount == 0)
+        session.expectWire(["A1 NOOP\r\n"])
+        session.finish([a1, duplicate])
+    }
+
     // MARK: Closing on a fault
 
     @Test("a fault closes the channel; a write handed on unflushed before it is never flushed")
@@ -568,10 +593,11 @@ extension IMAPClientHandlerPromiseTests {
 
     /// An `IMAPClientHandler` on an `EmbeddedChannel`, driven one write or read at a time.
     struct Session {
-        let channel = EmbeddedChannel(handler: IMAPClientHandler())
+        let channel: EmbeddedChannel
 
         /// Connected, so that `isActive` tells whether the handler closed it.
-        init() {
+        init(handler: IMAPClientHandler = IMAPClientHandler()) {
+            self.channel = EmbeddedChannel(handler: handler)
             #expect(throws: Never.self) {
                 try self.channel.connect(to: SocketAddress(ipAddress: "127.0.0.1", port: 0)).wait()
             }

@@ -131,10 +131,16 @@ internal final class IMAPInputProcessor<Decoder: IMAPMessageDecoder> {
         self.failure != nil
     }
 
+    /// Drops the buffered bytes, e.g. once the connection failed. A `process` running further up the
+    /// stack finds nothing more to decode.
+    internal func discardInput() {
+        self.input.removeAll()
+    }
+
     /// Records `error` as final and drops the buffered bytes.
     private func fail(_ error: Error) -> Error {
         self.failure = error
-        self.input.removeAll()
+        self.discardInput()
         return error
     }
 }

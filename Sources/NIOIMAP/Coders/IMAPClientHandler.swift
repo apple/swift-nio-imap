@@ -93,7 +93,7 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
             self.perform(self.state.failConnection(error), context: context)
             context.fireErrorCaught(error)
             guard failure == .first else { return }
-            self.close(context: context)
+            self.shutDown(context: context)
         }
     }
 
@@ -101,6 +101,11 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
     private enum Failure {
         case first
         case repeated
+    }
+
+    /// Bytes received and not yet parsed. For tests.
+    internal var bufferedInputByteCount: Int {
+        self.decoder.bufferedByteCount
     }
 
     public func handlerAdded(context: ChannelHandlerContext) {
@@ -181,13 +186,14 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
     private func fire(_ fault: StateMachine.Fault?, context: ChannelHandlerContext) {
         guard let fault else { return }
         context.fireErrorCaught(fault.error)
-        self.close(context: context)
+        self.shutDown(context: context)
     }
 
-    /// Closes after the connection failed, so that an app ignoring `errorCaught` isn't left with a dead
-    /// connection, and writes NIO holds unflushed fail rather than go out. Re-enters
-    /// `channelInactive`, which finds nothing left to fail.
-    private func close(context: ChannelHandlerContext) {
+    /// After the connection failed: drops unparsed input, which would never be parsed, and closes, so
+    /// that an app ignoring `errorCaught` isn't left with a dead connection, and writes NIO holds
+    /// unflushed fail rather than go out. Re-enters `channelInactive`, which finds nothing left to fail.
+    private func shutDown(context: ChannelHandlerContext) {
+        self.decoder.discardInput()
         context.close(promise: nil)
     }
 
