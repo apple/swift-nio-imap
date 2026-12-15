@@ -70,6 +70,7 @@ Parsing and encoding errors that may occur.
 - ``TooMuchRecursion``
 - ``ExceededMaximumMessageAttributesError``
 - ``ExceededMaximumBodySizeError``
+- ``ExceededMaximumBodyStructureSizeError``
 - ``ExceededLiteralSizeLimitError``
 
 ### Utilities

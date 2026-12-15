@@ -1929,10 +1929,11 @@ private struct BodyStructureTests {
             ParseFixture.invalidBodyStructure(#" UID 1"#, " UID 1", expected: .failure),
             ParseFixture.invalidBodyStructure(#" ()"#, " UID 1", expected: .failure),
             ParseFixture.invalidBodyStructure(#") (a)"#, " UID 1", expected: .failure),
+            // A literal announcing more than the limit allows.
             ParseFixture.invalidBodyStructure(
                 #"("text" "plain" ("CHARSET" {1234567}\#r\#nU(TF-(8) NIL NIL NIL 1423 44 NIL NIL NIL NIL)"#,
                 " UID 1",
-                expected: .failure
+                expected: .failureThrowing(ExceededMaximumBodyStructureSizeError.self)
             ),
             // Quoted string with backslash escapes inside an invalid body (covers the 0x5C case)
             ParseFixture.invalidBodyStructure(
@@ -1940,37 +1941,111 @@ private struct BodyStructureTests {
                 " UID 1",
                 expected: .success(.invalid)
             ),
-            // Run-away body: >200,000 non-special bytes → throws "Run-away body structure"
+            // Runaway body: more than the limit, never closing.
             ParseFixture.invalidBodyStructure(
                 "(" + String(repeating: "(", count: 200_000),
                 " UID 1",
-                expected: .failure
+                expected: .failureThrowing(ExceededMaximumBodyStructureSizeError.self)
             ),
-            // Run-away literals: each fits the 200,000 budget, together they exceed it.
-            // The third literal's length exceeds what is left → "Run-away literal in body structure"
+            // Runaway literals: each fits the limit, together they exceed it.
             ParseFixture.invalidBodyStructure(
                 "(" + String(repeating: "{70000}\r\n" + String(repeating: "x", count: 70_000) + " ", count: 3) + ")",
                 " UID 1",
-                expected: .failure
+                expected: .failureThrowing(ExceededMaximumBodyStructureSizeError.self)
             ),
-            // The second literal uses up exactly what is left → "Run-away body structure"
+            // Exactly the limit, counting every byte from `(` through `)`, literal included.
             ParseFixture.invalidBodyStructure(
-                "({100000}\r\n" + String(repeating: "x", count: 100_000)
-                    + " {99997}\r\n" + String(repeating: "x", count: 99_997) + ")",
-                " UID 1",
-                expected: .failure
-            ),
-            // One byte less leaves one byte of budget for the `)`.
-            ParseFixture.invalidBodyStructure(
-                "({100000}\r\n" + String(repeating: "x", count: 100_000)
-                    + " {99996}\r\n" + String(repeating: "x", count: 99_996) + ")",
+                BodyStructureCorpus.literalBody(length: GrammarParser.defaultBodyStructureMaximumSize),
                 " UID 1",
                 expected: .success(.invalid)
             ),
+            // One byte more.
+            ParseFixture.invalidBodyStructure(
+                BodyStructureCorpus.literalBody(length: GrammarParser.defaultBodyStructureMaximumSize + 1),
+                " UID 1",
+                expected: .failureThrowing(ExceededMaximumBodyStructureSizeError.self)
+            ),
+            // CRLF between tokens: the line ended inside the body.
+            ParseFixture.invalidBodyStructure("(\"a\"\r\n\"b\")", " UID 1", expected: .failure),
+            // CRLF inside a quoted string is skipped, as `parseQuoted` accepts it.
+            ParseFixture.invalidBodyStructure("(\"a\r\nb\")", " UID 1", expected: .success(.invalid)),
+            // Literal headers ending in a bare LF or a bare CR, as `matchNewline` allows.
+            ParseFixture.invalidBodyStructure("({3}\na\nb)", " UID 1", expected: .success(.invalid)),
+            ParseFixture.invalidBodyStructure("({3}\rabc)", " UID 1", expected: .success(.invalid)),
+            // Stray spaces before a literal header's newline: up to the cap, and one more.
+            ParseFixture.invalidBodyStructure(
+                "({3}" + String(repeating: " ", count: ParseInput.maximumStraySpaces) + "\r\nabc)",
+                " UID 1",
+                expected: .success(.invalid)
+            ),
+            ParseFixture.invalidBodyStructure(
+                "({3}" + String(repeating: " ", count: ParseInput.maximumStraySpaces + 1) + "\r\nabc)",
+                " UID 1",
+                expected: .failure
+            ),
+            // A non-synchronizing literal, as `parseLiteral` accepts it.
+            ParseFixture.invalidBodyStructure("({5+}\r\nabcde)", " UID 1", expected: .success(.invalid)),
+            ParseFixture.invalidBodyStructure("(~{3}\r\nabc)", " UID 1", expected: .success(.invalid)),
         ]
     )
     func parseInvalidBody(_ fixture: ParseFixture<MessageAttribute.BodyStructure>) {
         fixture.checkParsing()
+    }
+
+    @Test(
+        "body size limits",
+        arguments: [
+            ParseFixture.sizeLimitedBody(
+                BodyStructureCorpus.validBody(length: 64),
+                expected: .success(.valid(BodyStructureCorpus.validBodyValue(length: 64)))
+            ),
+            ParseFixture.sizeLimitedBody(BodyStructureCorpus.validBody(length: 65), expected: .success(.invalid)),
+            ParseFixture.sizeLimitedBody(BodyStructureCorpus.validBody(length: 128), expected: .success(.invalid)),
+            ParseFixture.sizeLimitedBody(
+                BodyStructureCorpus.validBody(length: 129),
+                expected: .failureThrowing(ExceededMaximumBodyStructureSizeError.self)
+            ),
+            ParseFixture.sizeLimitedBody(BodyStructureCorpus.malformedBody(length: 64), expected: .success(.invalid)),
+            ParseFixture.sizeLimitedBody(BodyStructureCorpus.malformedBody(length: 128), expected: .success(.invalid)),
+            ParseFixture.sizeLimitedBody(
+                BodyStructureCorpus.malformedBody(length: 129),
+                expected: .failureThrowing(ExceededMaximumBodyStructureSizeError.self)
+            ),
+            ParseFixture.sizeLimitedBody(
+                BodyStructureCorpus.literalBody(length: 129),
+                expected: .failureThrowing(ExceededMaximumBodyStructureSizeError.self)
+            ),
+        ]
+    )
+    func bodySizeLimits(_ fixture: ParseFixture<MessageAttribute.BodyStructure>) {
+        fixture.checkParsing()
+    }
+
+    @Test("the size limit applies to the top-level body only")
+    func sizeLimitIsTopLevelOnly() throws {
+        // A message/rfc822 part whose nested body alone is shorter than the limit.
+        let body =
+            #"("MESSAGE" "RFC822" NIL NIL NIL "7BIT" 1 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) "#
+            + #"("TEXT" "PLAIN" NIL NIL NIL "7BIT" 1 1) 1)"#
+        let parser = GrammarParser(
+            bodyStructureSizeLimit: body.utf8.count,
+            bodyStructureMaximumSize: 2 * body.utf8.count
+        )
+        let parsed = try TestUtilities.withParseInput(for: body + " UID 1") { input in
+            try parser.parseMessageAttributeBody(buffer: &input, tracker: .testTracker)
+        }
+        guard case .valid(.singlepart(let part)) = parsed, case .message = part.kind else {
+            Issue.record("expected a valid message/rfc822 part, got \(parsed)")
+            return
+        }
+        let tooSmall = GrammarParser(
+            bodyStructureSizeLimit: body.utf8.count - 1,
+            bodyStructureMaximumSize: 2 * body.utf8.count
+        )
+        let skipped = try TestUtilities.withParseInput(for: body + " UID 1") { input in
+            try tooSmall.parseMessageAttributeBody(buffer: &input, tracker: .testTracker)
+        }
+        #expect(skipped == .invalid)
     }
 
     @Test("underestimatedCount is 1 for singlepart, 3 for 2-part multipart")
@@ -2177,6 +2252,16 @@ extension ParseFixture<BodyStructure> {
 }
 
 extension ParseFixture<MessageAttribute.BodyStructure> {
+    /// `parseMessageAttributeBody` with limits soft 64, hard 128.
+    fileprivate static func sizeLimitedBody(_ input: String, expected: Expected) -> Self {
+        ParseFixture(
+            input: input,
+            terminator: " UID 1",
+            expected: expected,
+            parser: GrammarParser(bodyStructureSizeLimit: 64, bodyStructureMaximumSize: 128).parseMessageAttributeBody
+        )
+    }
+
     fileprivate static func invalidBodyStructure(
         _ input: String,
         _ terminator: String,

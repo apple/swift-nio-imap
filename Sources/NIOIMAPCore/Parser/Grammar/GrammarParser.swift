@@ -74,22 +74,35 @@ struct GrammarParser: @unchecked Sendable {
 
     let literalSizeLimit: Int
     let messageBodySizeLimit: Int
+    /// Above this length a top-level `body` is reported as ``MessageAttribute/BodyStructure/invalid``.
+    let bodyStructureSizeLimit: Int
+    /// Above this length a `body` fails with ``ExceededMaximumBodyStructureSizeError``.
+    let bodyStructureMaximumSize: Int
+
+    /// The default ``bodyStructureMaximumSize`` for a parser not configured by ``ResponseParser``.
+    static let defaultBodyStructureMaximumSize = 200_000
 
     /// Creates a new grammar parser with configurable limits.
     ///
     /// - Parameters:
     ///   - literalSizeLimit: Maximum size of a single literal. Defaults to ``IMAPDefaults/literalSizeLimit``.
     ///   - messageBodySizeLimit: Maximum size of a message body. Defaults to ``IMAPDefaults/bodySizeLimit``.
+    ///   - bodyStructureSizeLimit: Above this length a top-level `body` is reported as invalid. Defaults to none.
+    ///   - bodyStructureMaximumSize: Above this length a `body` fails the parse.
     ///   - parsedStringCache: Optional string caching function for memory optimization. When provided,
     ///     every parsed string is passed through this function, which can return a cached version
     ///     to reduce memory usage for responses with repeated strings. Defaults to `nil`.
     init(
         literalSizeLimit: Int = IMAPDefaults.literalSizeLimit,
         messageBodySizeLimit: Int = IMAPDefaults.bodySizeLimit,
+        bodyStructureSizeLimit: Int = .max,
+        bodyStructureMaximumSize: Int = GrammarParser.defaultBodyStructureMaximumSize,
         parsedStringCache: ((String) -> String)? = nil
     ) {
         self.literalSizeLimit = literalSizeLimit
         self.messageBodySizeLimit = messageBodySizeLimit
+        self.bodyStructureSizeLimit = bodyStructureSizeLimit
+        self.bodyStructureMaximumSize = bodyStructureMaximumSize
         self.parsedStringCache = parsedStringCache ?? Self.defaultParsedStringCache
     }
 }

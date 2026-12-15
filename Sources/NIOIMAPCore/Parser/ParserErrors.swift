@@ -69,6 +69,7 @@ enum ParseFailure: Error {
     case literalSizeExceeded(ExceededLiteralSizeLimitError)
     case messageAttributesExceeded(ExceededMaximumMessageAttributesError)
     case bodySizeExceeded(ExceededMaximumBodySizeError)
+    case bodyStructureSizeExceeded(ExceededMaximumBodyStructureSizeError)
     /// An error from an untyped API the grammar calls (`MailboxPath.init`, `ModifiedUTF7.decode`). Boxed;
     /// cold paths only.
     case other(any Error)
@@ -111,6 +112,7 @@ enum ParseFailure: Error {
         case let error as ExceededLiteralSizeLimitError: self = .literalSizeExceeded(error)
         case let error as ExceededMaximumMessageAttributesError: self = .messageAttributesExceeded(error)
         case let error as ExceededMaximumBodySizeError: self = .bodySizeExceeded(error)
+        case let error as ExceededMaximumBodyStructureSizeError: self = .bodyStructureSizeExceeded(error)
         default: self = .other(error)
         }
     }
@@ -126,6 +128,7 @@ enum ParseFailure: Error {
         case .literalSizeExceeded(let error): error
         case .messageAttributesExceeded(let error): error
         case .bodySizeExceeded(let error): error
+        case .bodyStructureSizeExceeded(let error): error
         case .other(let error): error
         }
     }

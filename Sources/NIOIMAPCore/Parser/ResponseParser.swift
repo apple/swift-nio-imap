@@ -62,6 +62,32 @@ public struct ExceededMaximumBodySizeError: Error {
     }
 }
 
+/// Parsing a server response exceeded the maximum allowed `BODYSTRUCTURE` size.
+///
+/// The parser reports a `BODYSTRUCTURE` longer than ``ResponseParser/Options/bodyStructureSizeLimit`` as
+/// ``MessageAttribute/BodyStructure/invalid`` and skips it. It throws this error for one longer than twice
+/// ``ResponseParser/Options/bufferLimit``: a safety limit, so a runaway structure can't hold the
+/// connection forever. The connection is unusable afterward.
+///
+/// - SeeAlso: ``ResponseParser/Options``
+public struct ExceededMaximumBodyStructureSizeError: Error {
+    /// How long the `BODYSTRUCTURE` was known to be when it was rejected: at least `maximumCount + 1`.
+    public var actualCount: Int
+
+    /// The most bytes a `BODYSTRUCTURE` may have.
+    public var maximumCount: Int
+
+    /// Creates a new error with the actual and maximum sizes.
+    ///
+    /// - Parameters:
+    ///   - actualCount: How long the `BODYSTRUCTURE` was known to be
+    ///   - maximumCount: The limit
+    public init(actualCount: Int, maximumCount: Int) {
+        self.actualCount = actualCount
+        self.maximumCount = maximumCount
+    }
+}
+
 /// A parser for IMAP server responses.
 ///
 /// `ResponseParser` incrementally parses the stream of bytes sent by an IMAP server,
@@ -96,12 +122,27 @@ public struct ResponseParser: Parser, Sendable {
     /// DoS protection and memory management when dealing with potentially untrusted
     /// server responses.
     public struct Options: Sendable {
-        /// The maximum amount of data the parser can buffer at any time.
+        /// The most bytes that may be waiting for a response to complete.
         ///
-        /// If the parser's internal buffer exceeds this limit, parsing fails. This
-        /// prevents malformed responses from consuming excessive memory.
-        /// Defaults to 8192 bytes.
+        /// The parser does not enforce it: whoever owns the buffer does, as `IMAPClientHandler` does with its
+        /// `maximumBufferSize`, which it copies here. The parser uses it to bound `BODYSTRUCTURE`s: one longer
+        /// than ``bodyStructureSizeLimit`` is skipped as it arrives instead of buffered, and one longer than
+        /// twice ``bufferLimit`` fails with ``ExceededMaximumBodyStructureSizeError``.
+        ///
+        /// Defaults to ``IMAPDefaults/responseLineLengthLimit``.
         public var bufferLimit: Int
+
+        /// The length above which a `BODYSTRUCTURE` is reported as ``MessageAttribute/BodyStructure/invalid``
+        /// instead of being parsed.
+        ///
+        /// Measured from its opening `(` through its closing `)`, literals included. A longer one is
+        /// skipped as it arrives rather than buffered, so it is not bounded by ``bufferLimit``; one
+        /// longer than twice ``bufferLimit`` fails with ``ExceededMaximumBodyStructureSizeError``.
+        /// The parser caps it a few bytes below ``bufferLimit`` to leave room for the attribute name, so a
+        /// very small ``bufferLimit`` makes every `BODYSTRUCTURE` `.invalid`.
+        ///
+        /// Defaults to ``IMAPDefaults/bodyStructureSizeLimit``.
+        public var bodyStructureSizeLimit: Int
 
         /// The maximum number of message attributes allowed in a single FETCH response.
         ///
@@ -131,19 +172,23 @@ public struct ResponseParser: Parser, Sendable {
         /// Creates new response parser options.
         ///
         /// - Parameters:
-        ///   - bufferLimit: Maximum buffered bytes. Defaults to 8192.
+        ///   - bufferLimit: Maximum buffered bytes. Defaults to ``IMAPDefaults/responseLineLengthLimit``.
+        ///   - bodyStructureSizeLimit: Length above which a `BODYSTRUCTURE` is `.invalid`.
+        ///     Defaults to ``IMAPDefaults/bodyStructureSizeLimit``.
         ///   - messageAttributeLimit: Maximum FETCH attributes. Defaults to Int.max.
         ///   - bodySizeLimit: Maximum body size. Defaults to UInt64.max.
         ///   - literalSizeLimit: Maximum literal size. Defaults to 4096 bytes.
         ///   - parsedStringCache: Optional string caching function. Defaults to nil.
         public init(
-            bufferLimit: Int = 8_192,
+            bufferLimit: Int = IMAPDefaults.responseLineLengthLimit,
+            bodyStructureSizeLimit: Int = IMAPDefaults.bodyStructureSizeLimit,
             messageAttributeLimit: Int = .max,
             bodySizeLimit: UInt64 = .max,
             literalSizeLimit: Int = IMAPDefaults.literalSizeLimit,
             parsedStringCache: (@Sendable (String) -> String)? = nil
         ) {
             self.bufferLimit = bufferLimit
+            self.bodyStructureSizeLimit = bodyStructureSizeLimit
             self.messageAttributeLimit = messageAttributeLimit
             self.bodySizeLimit = bodySizeLimit
             self.literalSizeLimit = literalSizeLimit
@@ -166,6 +211,8 @@ public struct ResponseParser: Parser, Sendable {
         case response(ResponseState)
         case streamingQuoted(attributeCount: Int)
         case attributeBytes(Int, attributeCount: Int)
+        /// Discarding, as it arrives, a `BODYSTRUCTURE` too long to parse. Ends with `.body(.invalid, …)`.
+        case skippingBodyStructure(BodyStructureScanner, hasExtensionData: Bool, attributeCount: Int)
     }
 
     let parser: GrammarParser
@@ -188,12 +235,36 @@ public struct ResponseParser: Parser, Sendable {
         self.bufferLimit = options.bufferLimit
         self.mode = .response(.fetchOrNormal)
         self.messageAttributeLimit = options.messageAttributeLimit
+        let bodyStructureSizeLimit = Self.bodyStructureSizeLimit(options: options)
         self.parser = GrammarParser(
             literalSizeLimit: options.literalSizeLimit,
+            bodyStructureSizeLimit: bodyStructureSizeLimit,
+            bodyStructureMaximumSize: Self.bodyStructureMaximumSize(bufferLimit: options.bufferLimit),
             parsedStringCache: options.parsedStringCache
         )
         self.bodySizeLimit = options.bodySizeLimit
         self.lastResponseNewlineEnding = nil
+    }
+
+    /// Room left within ``Options/bufferLimit`` for what precedes a body: ` BODYSTRUCTURE (`.
+    ///
+    /// Skipping starts once ``Options/bodyStructureSizeLimit`` bytes of the body have arrived. If that
+    /// limit equaled the buffer limit, the attribute name ahead of the body would push the buffer over first.
+    static let bodyStructureHeadroom = 64
+
+    /// A `BODYSTRUCTURE` may be this many times ``Options/bufferLimit`` before it fails the parse.
+    static let bodyStructureMaximumSizeFactor = 2
+
+    /// The length above which a `BODYSTRUCTURE` is skipped: as configured, but leaving room for the
+    /// attribute name within the buffer limit.
+    static func bodyStructureSizeLimit(options: Options) -> Int {
+        Swift.min(options.bodyStructureSizeLimit, Swift.max(0, options.bufferLimit - Self.bodyStructureHeadroom))
+    }
+
+    /// The length above which a `BODYSTRUCTURE` fails the parse: twice the buffer limit, saturating.
+    static func bodyStructureMaximumSize(bufferLimit: Int) -> Int {
+        let (scaled, overflow) = bufferLimit.multipliedReportingOverflow(by: Self.bodyStructureMaximumSizeFactor)
+        return overflow ? .max : scaled
     }
 
     /// Parses a server response from incoming bytes.
@@ -202,8 +273,10 @@ public struct ResponseParser: Parser, Sendable {
     /// The parser maintains state across calls, so it can handle responses that arrive
     /// fragmented across multiple network packets.
     ///
-    /// Returns `nil` when more data is needed. Throws an error if:
-    /// - The buffer exceeds ``Options/bufferLimit``
+    /// Returns `nil` when more data is needed, possibly after consuming some: a `BODYSTRUCTURE` longer than
+    /// ``Options/bodyStructureSizeLimit`` is discarded as it arrives, and reported as
+    /// ``MessageAttribute/BodyStructure/invalid`` once it ends. Throws an error if:
+    /// - A `BODYSTRUCTURE` exceeds twice ``Options/bufferLimit``
     /// - A literal exceeds ``Options/literalSizeLimit``
     /// - A FETCH response has too many attributes (exceeds ``Options/messageAttributeLimit``)
     /// - A body exceeds ``Options/bodySizeLimit``
@@ -218,6 +291,7 @@ public struct ResponseParser: Parser, Sendable {
     ///
     /// - Throws: ``ParserError`` for syntax errors, ``ExceededMaximumMessageAttributesError``
     ///   for attribute limit violations, ``ExceededMaximumBodySizeError`` for body size violations,
+    ///   ``ExceededMaximumBodyStructureSizeError`` for a runaway `BODYSTRUCTURE`,
     ///   ``TooMuchRecursion`` for overly nested structures, ``NoForwardProgress`` if parsing stopped
     ///   consuming input.
     ///
@@ -246,11 +320,16 @@ public struct ResponseParser: Parser, Sendable {
                         self.lastResponseNewlineEnding = .crlf
                     }
 
-                    let result = try self.parseResponseAndNewline(
-                        state: state,
-                        buffer: &input,
-                        tracker: tracker
-                    )
+                    let result: ResponseAndNewline
+                    do throws(ParseFailure) {
+                        result = try self.parseResponseAndNewline(state: state, buffer: &input, tracker: tracker)
+                    } catch .incomplete {
+                        // Too long to wait for? Then skip it instead.
+                        guard case .fetchMiddle(let attributeCount) = state,
+                            try self.startSkippingBodyStructure(buffer: &input, attributeCount: attributeCount)
+                        else { throw .incomplete }
+                        return nil
+                    }
                     self.lastResponseNewlineEnding = result.newline
                     return result.response
                 case .attributeBytes(let remaining, attributeCount: let attributeCount):
@@ -270,6 +349,13 @@ public struct ResponseParser: Parser, Sendable {
                     )
                 case .streamingQuoted(attributeCount: let attributeCount):
                     return .response(try self.parseQuotedBytes(buffer: &input, attributeCount: attributeCount))
+                case .skippingBodyStructure(let scanner, let hasExtensionData, let attributeCount):
+                    return try self.skipBodyStructure(
+                        buffer: &input,
+                        scanner: scanner,
+                        hasExtensionData: hasExtensionData,
+                        attributeCount: attributeCount
+                    ).map { .response($0) }
                 }
             } catch .incomplete {
                 return nil
@@ -505,8 +591,96 @@ extension ResponseParser {
             expected: .streamingQuoted(attributeCount: attributeCount),
             next: .attributeBytes(0, attributeCount: attributeCount),
             // `parseQuoted` unescapes into a fresh array when the string contains escapes, and it is
-            // bounded by `lineLengthLimit` either way, so these bytes are owned rather than referenced.
+            // bounded by the handler's buffer limit either way, so these bytes are owned rather than referenced.
             returnValue: .fetch(.streamingBytes(IMAPBuffer(quoted)))
+        )
+    }
+}
+
+// MARK: - Skip a long BODYSTRUCTURE
+
+extension ResponseParser {
+    /// Starts skipping, if the incomplete attribute at the read position is a `BODYSTRUCTURE` (or a `BODY`
+    /// without a section) of which at least ``Options/bodyStructureSizeLimit`` bytes have arrived.
+    ///
+    /// That many bytes and no end yet means it is longer than the limit, so it would be `.invalid` anyway:
+    /// discarding it as it arrives gives the same result as parsing it whole, without buffering it.
+    ///
+    /// ```
+    ///  BODYSTRUCTURE ((… 24 KiB and counting …
+    /// └ keyword ────┘└ body: scanned, consumed, mode = .skippingBodyStructure
+    /// ```
+    ///
+    /// - Returns: `true` if skipping started; otherwise `false`, having consumed nothing.
+    private mutating func startSkippingBodyStructure(
+        buffer: inout ParseInput,
+        attributeCount: Int
+    ) throws(ParseFailure) -> Bool {
+        let sizeLimit = self.parser.bodyStructureSizeLimit
+        var probe = copy buffer
+        guard let hasExtensionData = Self.matchBodyStructureKeyword(&probe),
+            probe.peek() == UInt8(ascii: "("),
+            probe.remaining >= sizeLimit
+        else { return false }
+
+        var scanner = BodyStructureScanner(maximumByteCount: self.parser.bodyStructureMaximumSize)
+        // Complete after all: the attribute is not what is incomplete.
+        guard try scanner.scan(&probe) == .needsMoreInput else { return false }
+        _ = try self.guardFetchMiddleAttributeCount()
+        buffer = probe
+        self.mode = .skippingBodyStructure(scanner, hasExtensionData: hasExtensionData, attributeCount: attributeCount)
+        return true
+    }
+
+    /// Consumes `[SP] ("BODYSTRUCTURE" / "BODY") 1*SP`. Returns `true` for `BODYSTRUCTURE`, `false` for
+    /// `BODY`, or `nil` if the attribute is something else or hasn't fully arrived.
+    ///
+    /// `BODY[` does not match: a section streams or parses as before.
+    private static func matchBodyStructureKeyword(_ buffer: inout ParseInput) -> Bool? {
+        do throws(ParseFailure) {
+            if buffer.peek() == UInt8(ascii: " ") { try buffer.parseSpaces() }
+            let hasExtensionData: Bool
+            do throws(ParseFailure) {
+                try buffer.matchFixed("BODYSTRUCTURE")
+                hasExtensionData = true
+            } catch .mismatch {
+                try buffer.matchFixed("BODY")
+                hasExtensionData = false
+            }
+            try buffer.parseSpaces()
+            return hasExtensionData
+        } catch {
+            return nil
+        }
+    }
+
+    /// Discards what has arrived of the `BODYSTRUCTURE` being skipped.
+    ///
+    /// - Returns: `.body(.invalid, …)` once it ends, `nil` until then.
+    private mutating func skipBodyStructure(
+        buffer: inout ParseInput,
+        scanner: BodyStructureScanner,
+        hasExtensionData: Bool,
+        attributeCount: Int
+    ) throws(ParseFailure) -> Response? {
+        var updated = scanner
+        guard try updated.scan(&buffer) == .complete else {
+            self.mode = .skippingBodyStructure(
+                updated,
+                hasExtensionData: hasExtensionData,
+                attributeCount: attributeCount
+            )
+            return nil
+        }
+        self.lastResponseNewlineEnding = nil
+        return self.moveStateMachine(
+            expected: .skippingBodyStructure(
+                scanner,
+                hasExtensionData: hasExtensionData,
+                attributeCount: attributeCount
+            ),
+            next: .response(.fetchMiddle(attributeCount: attributeCount + 1)),
+            returnValue: .fetch(.simpleAttribute(.body(.invalid, hasExtensionData: hasExtensionData)))
         )
     }
 }

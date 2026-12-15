@@ -362,6 +362,7 @@ extension ParseInputCombinatorTests {
             case .literalSizeExceeded: "literalSizeExceeded"
             case .messageAttributesExceeded: "messageAttributesExceeded"
             case .bodySizeExceeded: "bodySizeExceeded"
+            case .bodyStructureSizeExceeded: "bodyStructureSizeExceeded"
             case .other: "other"
             }
         }
@@ -374,6 +375,7 @@ extension ParseInputCombinatorTests {
             .literalSizeExceeded(ExceededLiteralSizeLimitError(actualCount: 2, maximumCount: 1)),
             .messageAttributesExceeded(ExceededMaximumMessageAttributesError(actualCount: 2, maximumCount: 1)),
             .bodySizeExceeded(ExceededMaximumBodySizeError(actualCount: 2, maximumCount: 1)),
+            .bodyStructureSizeExceeded(ExceededMaximumBodyStructureSizeError(actualCount: 2, maximumCount: 1)),
             .other(Unrelated()),
         ]
         for failure in failures {
