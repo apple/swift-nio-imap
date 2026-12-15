@@ -535,6 +535,8 @@ extension IMAPClientHandlerPropertyTests {
         }
 
         private static let messageBytes: IMAPBuffer = "abc"
+        /// Non-ASCII, so APPEND sends it as a literal and waits for `+` mid-part (`appendingLiteral`).
+        private static let literalMailbox = MailboxName("å")
         private static let flushPercentage: UInt64 = 75
 
         private var random: SplitMix64
@@ -584,6 +586,8 @@ extension IMAPClientHandlerPropertyTests {
                 self.running.append(command)
                 switch kind {
                 case .literal where self.downstream == .passive:
+                    self.awaitingContinuation.append((tag, .line(prefix: "\(tag) ")))
+                case .append where self.downstream == .passive && Self.hasLiteralMailbox(part):
                     self.awaitingContinuation.append((tag, .line(prefix: "\(tag) ")))
                 case .idle, .authenticate:
                     self.awaitingContinuation.append((tag, .written(future)))
@@ -754,7 +758,8 @@ extension IMAPClientHandlerPropertyTests {
                 let tag = self.freshTag()
                 self.pendingKind = (tag, .append)
                 self.append = (tag, .begin)
-                return .append(.start(tag: tag, appendingTo: .inbox))
+                let mailbox = Bool.random(using: &self.random) ? Self.literalMailbox : .inbox
+                return .append(.start(tag: tag, appendingTo: mailbox))
             }
             switch next {
             case .begin:
@@ -779,6 +784,11 @@ extension IMAPClientHandlerPropertyTests {
 
         private mutating func flushMode() -> FlushMode {
             UInt64.random(in: 0..<100, using: &self.random) < Self.flushPercentage ? .flush : .noFlush
+        }
+
+        private static func hasLiteralMailbox(_ part: CommandStreamPart) -> Bool {
+            guard case .append(.start(_, let mailbox)) = part else { return false }
+            return mailbox == Self.literalMailbox
         }
 
         private static func hasSucceeded(_ future: EventLoopFuture<Void>) -> Bool {
