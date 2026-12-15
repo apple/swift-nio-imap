@@ -506,7 +506,7 @@ struct IMAPClientHandlerPromiseTests {
         session.expectPending(login)
     }
 
-    @Test("a fault on a socket fails a write handed on unflushed before it; nothing reaches the peer")
+    @Test("a fault on a socket fails a write handed on unflushed before it, even if flushed from `errorCaught`")
     func faultOnSocket() throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         defer { try? group.syncShutdownGracefully() }
@@ -516,6 +516,8 @@ struct IMAPClientHandlerPromiseTests {
 
         let login = try channel.eventLoop.submit {
             try channel.pipeline.syncOperations.addHandler(IMAPClientHandler())
+            // Flushes between the fault and the handler's close.
+            try channel.pipeline.syncOperations.addHandler(ErrorRecorder(reacting: .flush))
             return channel.write(IMAPClientHandler.Message.part(Self.secretLogin))
         }.wait()
         try channel.eventLoop.submit {
@@ -543,7 +545,7 @@ struct IMAPClientHandlerPromiseTests {
     @Test("a handler that closes on `errorCaught` too is harmless")
     func closeOnErrorCaughtIsHarmless() {
         let session = Session()
-        let errors = ErrorRecorder(closing: .close)
+        let errors = ErrorRecorder(reacting: .close)
         #expect(throws: Never.self) { try session.channel.pipeline.syncOperations.addHandler(errors) }
         let a1 = session.write(Self.login("A1"))
         session.expectWire([Self.loginHead])
@@ -758,12 +760,14 @@ private final class ErrorRecorder: ChannelInboundHandler {
         case none
         /// Close the channel, as many apps do.
         case close
+        /// Flush, before the handler closes.
+        case flush
     }
 
     private let reaction: Reaction
     private(set) var errors: [any Error] = []
 
-    init(closing reaction: Reaction = .none) {
+    init(reacting reaction: Reaction = .none) {
         self.reaction = reaction
     }
 
@@ -773,8 +777,14 @@ private final class ErrorRecorder: ChannelInboundHandler {
 
     func errorCaught(context: ChannelHandlerContext, error: any Error) {
         self.errors.append(error)
-        guard self.reaction == .close else { return }
-        context.close(promise: nil)
+        switch self.reaction {
+        case .none:
+            return
+        case .close:
+            context.close(promise: nil)
+        case .flush:
+            context.flush()
+        }
     }
 }
 
