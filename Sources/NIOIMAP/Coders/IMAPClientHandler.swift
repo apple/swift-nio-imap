@@ -21,6 +21,9 @@ import OrderedCollections
 /// A fault — a write the protocol state forbids, a server protocol violation, a parse error — fails the
 /// connection: the handler fires the error once, fails every pending write, and closes the channel.
 /// Nothing more is flushed, not even writes handed on before the fault.
+///
+/// Pending writes don't fail in write order: those the handler still holds fail first, on the fault;
+/// older ones it handed on unflushed fail later, when the channel closes.
 public final class IMAPClientHandler: ChannelDuplexHandler {
     /// Should receive a raw buffer in, after any TLS.
     public typealias InboundIn = ByteBuffer
