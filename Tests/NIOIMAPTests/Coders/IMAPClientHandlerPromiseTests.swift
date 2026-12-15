@@ -101,16 +101,33 @@ struct IMAPClientHandlerPromiseTests {
         session.finish([start])
     }
 
-    @Test("a fault attaches the failed literal's promise to the `UnexpectedResponse`")
+    @Test("a fault attaches the failed literal's promise to the fired `UnexpectedResponse` only")
     func faultAttachesLiteralPromise() {
         let session = Session()
         let start = session.write(.append(.start(tag: "A1", appendingTo: .init("å"))))
         session.expectWire(["A1 APPEND {2}\r\n"])
 
-        session.read("A9 OK x\r\n", faultingWith: .commandCompletionWithUnknownTag(tag: "A9"))
+        let fired = session.read("A9 OK x\r\n", failingWith: UnexpectedResponse.self)
+        #expect(fired?.activePromise?.futureResult === start)
+        // On the promise's own failure it would make a cycle: future → error → promise → future.
         let error = session.expectFailed(start, with: UnexpectedResponse.self)
-        #expect(error?.activePromise?.futureResult === start)
+        #expect(error?.kind == .commandCompletionWithUnknownTag(tag: "A9"))
+        #expect(error?.activePromise == nil)
         session.finish([start])
+    }
+
+    @Test("a faulted literal's future is released: its error doesn't hold its promise")
+    func faultedPromiseIsReleased() {
+        weak var faulted: EventLoopFuture<Void>?
+        do {
+            let session = Session()
+            let start = session.write(.append(.start(tag: "A1", appendingTo: .init("å"))))
+            faulted = start
+            session.expectWire(["A1 APPEND {2}\r\n"])
+            session.read("A9 OK x\r\n", faultingWith: .commandCompletionWithUnknownTag(tag: "A9"))
+            session.finish([start])
+        }
+        #expect(faulted == nil)
     }
 
     // #858: a rejected write is a client bug and fails the connection.

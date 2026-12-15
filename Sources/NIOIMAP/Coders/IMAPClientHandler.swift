@@ -216,8 +216,9 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
         }
     }
 
-    /// Attaches the pending literal's promise, which a fault failed, to its ``UnexpectedResponse``: on
-    /// the fault and on that promise's failure. Keeps ``UnexpectedResponse/activePromise`` as it was.
+    /// Attaches the pending literal's promise, which a fault failed, to the fired
+    /// ``UnexpectedResponse``, as ``UnexpectedResponse/activePromise`` always was. Not to the error the
+    /// promise fails with: that would be a cycle, future → error → promise → future.
     private static func attachingFaultedPromise(_ effects: StateMachine.Effects) -> StateMachine.Effects {
         guard var fault = effects.fault?.error as? UnexpectedResponse, let promise = effects.fault?.orphanedPromise
         else {
@@ -226,10 +227,6 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
         fault.activePromise = promise
         var effects = effects
         effects.fault?.error = fault
-        for index in effects.completions.indices {
-            guard case .fail(promise?, _) = effects.completions[index] else { continue }
-            effects.completions[index] = .fail(promise, fault)
-        }
         return effects
     }
 
