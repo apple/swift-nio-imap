@@ -109,8 +109,12 @@ extension ParseInputTests {
     @Test("number lists spanning append batches", arguments: [1, 63, 64, 65, 127, 128, 129, 1_000])
     func numberListsSpanningBatches(_ count: Int) {
         // Alternating 1 and 9 digits, so both the byte-by-byte and the 8-bytes-at-a-time paths run.
-        let values = (0..<count).map { UInt32($0 % 2 == 0 ? $0 + 1 : 100_000_000 + $0) }
-        let spaced = values.map { " \($0)" }.joined() + "\r\n"
+        let values: [UInt32] = (0..<count).map { (i: Int) -> UInt32 in
+            let small: UInt32 = UInt32(i + 1)
+            let large: UInt32 = UInt32(100_000_000 + i)
+            return i % 2 == 0 ? small : large
+        }
+        let spaced: String = values.map { " \($0)" }.joined() + "\r\n"
         ParseInputHarness.withSpan(spaced) { buffer in
             var numbers: [UInt32] = []
             let appended = buffer.parseSpaceSeparatedNZNumbers(appendingTo: &numbers) { $0 }
@@ -207,7 +211,9 @@ extension ParseInputTests {
                 consumed = firstEnd
                 continue
             }
-            guard let (second, secondEnd) = referenceNumber(bytes, after: UInt8(ascii: ":"), at: firstEnd) else { break }
+            guard let (second, secondEnd) = referenceNumber(bytes, after: UInt8(ascii: ":"), at: firstEnd) else {
+                break
+            }
             values.append(min(first, second)...max(first, second))
             consumed = secondEnd
         }

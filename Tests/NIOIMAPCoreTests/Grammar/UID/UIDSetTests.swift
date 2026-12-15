@@ -77,7 +77,9 @@ struct UIDSetTests {
     // head of the array when it gives up, and the fallback must still see every range.
     @Test("init from ranges: out-of-order range after merged ones")
     func initFromRangesOutOfOrderAfterMerge() {
-        let set = MessageIdentifierSet([1...3, 2...6, 4...4, 20...21, 8...9, 30...30].map { MessageIdentifierRange<UID>($0) })
+        let set = MessageIdentifierSet(
+            [1...3, 2...6, 4...4, 20...21, 8...9, 30...30].map { MessageIdentifierRange<UID>($0) }
+        )
         #expect(set.debugDescription == "1:6,8:9,20:21,30")
     }
 

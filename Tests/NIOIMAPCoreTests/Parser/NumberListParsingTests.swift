@@ -172,7 +172,9 @@ struct SearchFastPathTests {
             let line = "SEARCH " + values.map(String.init).joined(separator: " ")
             fixtures.append(fixture(line, expected: search(values)))
             // The fast path hands over to the generic grammar for `(MODSEQ …)`.
-            fixtures.append(fixture(line + " (MODSEQ 917162500)", expected: search(values, modificationSequence: 917_162_500)))
+            fixtures.append(
+                fixture(line + " (MODSEQ 917162500)", expected: search(values, modificationSequence: 917_162_500))
+            )
         }
         fixtures += [
             // Extra spaces make the scanner stop; the generic grammar accepts them and the scanner resumes.
@@ -206,7 +208,9 @@ struct ExtendedSearchFastPathTests {
             cases.append(withLast)
         }
         return cases.map { elements in
-            let set = MessageIdentifierSetNonEmpty(set: referenceSet(of: elements) as MessageIdentifierSet<UnknownMessageIdentifier>)!
+            let set = MessageIdentifierSetNonEmpty(
+                set: referenceSet(of: elements) as MessageIdentifierSet<UnknownMessageIdentifier>
+            )!
             return ParseFixture(
                 input: #" (TAG "A1") UID ALL \#(text(of: elements)) COUNT \#(elements.count)"#,
                 terminator: "\r\n",

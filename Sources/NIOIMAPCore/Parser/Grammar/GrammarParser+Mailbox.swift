@@ -100,7 +100,9 @@ extension GrammarParser {
                 // spaces, `(MODSEQ …)`), one generic element follows, then the fast path resumes.
                 var identifiers: [UnknownMessageIdentifier] = []
                 if lineLength >= searchReservationThreshold {
-                    identifiers.reserveCapacity(Swift.min(lineLength / searchBytesPerUIDEstimate, searchReservedUIDLimit))
+                    identifiers.reserveCapacity(
+                        Swift.min(lineLength / searchBytesPerUIDEstimate, searchReservedUIDLimit)
+                    )
                 }
                 while true {
                     buffer.parseSpaceSeparatedNZNumbers(appendingTo: &identifiers) {

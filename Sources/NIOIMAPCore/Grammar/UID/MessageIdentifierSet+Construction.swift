@@ -40,7 +40,6 @@ extension MessageIdentifierSet {
         self._ranges = Self.makeRangeSet(consume ranges)
     }
 
-
     /// A `RangeSet` holding the union of `ranges`.
     ///
     /// Sorted input (the usual case) takes the fast path above; anything else falls back to
@@ -107,8 +106,9 @@ extension Range where Bound == MessageIdentificationShiftWrapper {
     /// - Precondition: `bounds.lowerBound >= 1`, as for every identifier.
     init(identifierBounds bounds: ClosedRange<UInt32>) {
         self =
-            MessageIdentificationShiftWrapper(rawValue: bounds.lowerBound - 1)
-            ..< MessageIdentificationShiftWrapper(rawValue: bounds.upperBound)
+            MessageIdentificationShiftWrapper(
+                rawValue: bounds.lowerBound - 1
+            )..<MessageIdentificationShiftWrapper(rawValue: bounds.upperBound)
     }
 }
 
