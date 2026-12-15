@@ -94,6 +94,18 @@ struct IMAPClientHandlerPromiseTests {
         session.finish([start])
     }
 
+    @Test("a fault attaches the failed literal's promise to the `UnexpectedResponse`")
+    func faultAttachesLiteralPromise() {
+        let session = Session()
+        let start = session.write(.append(.start(tag: "A1", appendingTo: .init("å"))))
+        session.expectWire(["A1 APPEND {2}\r\n"])
+
+        session.read("A9 OK x\r\n", faultingWith: .commandCompletionWithUnknownTag(tag: "A9"))
+        let error = session.expectFailed(start, with: UnexpectedResponse.self)
+        #expect(error?.activePromise?.futureResult === start)
+        session.finish([start])
+    }
+
     @Test("L3/F2: an unflushed part left behind by `+` is sent or rejected by the next write, in order")
     func l3UnflushedPartBeforeNextWrite() {
         withKnownIssue(Self.knownIssue) {

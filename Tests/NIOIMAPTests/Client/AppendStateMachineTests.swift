@@ -17,7 +17,7 @@ import Foundation
 import Testing
 
 @Suite struct AppendStateMachineTests {
-    var stateMachine: ClientStateMachine.Append!
+    var stateMachine: ClientSubstates.Append!
 
     init() {
         self.stateMachine = .init(tag: "A1")
@@ -46,7 +46,7 @@ import Testing
         try self.stateMachine.sendCommand(.append(.finish))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        var result: ClientStateMachine.Append.ReceiveResponseResult?
+        var result: ClientSubstates.Append.ReceiveResponseResult?
         #expect(throws: Never.self) {
             result = try self.stateMachine.receiveResponse(
                 .tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "OK"))))
@@ -110,7 +110,7 @@ import Testing
         try self.stateMachine.sendCommand(.append(.finish))
         #expect(!self.stateMachine.isWaitingForContinuationRequest)
 
-        var result: ClientStateMachine.Append.ReceiveResponseResult?
+        var result: ClientSubstates.Append.ReceiveResponseResult?
         #expect(throws: Never.self) {
             result = try self.stateMachine.receiveResponse(
                 .tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "OK"))))

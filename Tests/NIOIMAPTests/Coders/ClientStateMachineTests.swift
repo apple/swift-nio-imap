@@ -17,8 +17,88 @@ import NIO
 @_spi(NIOIMAPInternal) @testable import NIOIMAPCore
 import Testing
 
-private func makeStateMachine() -> ClientStateMachine {
-    ClientStateMachine(encodingOptions: .fixed(.rfc3501))
+/// Promise tokens are plain integers.
+typealias TestStateMachine = ClientStateMachine<Int>
+private typealias Effects = TestStateMachine.Effects
+
+private func makeStateMachine() -> TestStateMachine {
+    TestStateMachine(encodingOptions: .fixed(.rfc3501))
+}
+
+extension ClientStateMachine.Effects {
+    /// The error of the first rejection or failure, or the fault.
+    var error: (any Error)? {
+        self.fault?.error ?? self.completions.lazy.compactMap(\.error).first
+    }
+
+    /// Whether a part was rejected or failed, or the connection faulted.
+    var hasError: Bool { self.error != nil }
+
+    /// The error of the first rejection.
+    var rejection: (any Error)? {
+        for case .reject(_, let error) in self.completions {
+            return error
+        }
+        return nil
+    }
+
+    /// Nothing to perform.
+    var isEmpty: Bool {
+        self.writes.isEmpty && self.completions.isEmpty && self.forward == .none && self.fault == nil
+        }
+}
+
+extension ClientStateMachine.Completion {
+    var promise: P? {
+        switch self {
+        case .succeed(let promise), .reject(let promise, _), .fail(let promise, _):
+            promise
+        }
+    }
+
+    var error: (any Error)? {
+        switch self {
+        case .succeed:
+            nil
+        case .reject(_, let error), .fail(_, let error):
+            error
+        }
+    }
+}
+
+/// Errors are equal by `==` if they're `Equatable`, e.g. `InvalidCommandForState`, whose description
+/// redacts the command. Otherwise if they have the same type and read the same.
+private func sameError(_ lhs: (any Error)?, _ rhs: (any Error)?) -> Bool {
+    guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+    if let lhs = (lhs as Any) as? any Equatable {
+        return isEqual(lhs, rhs)
+    }
+    return type(of: lhs) == type(of: rhs) && String(reflecting: lhs) == String(reflecting: rhs)
+}
+
+private func isEqual<E: Equatable>(_ lhs: E, _ rhs: Any) -> Bool {
+    (rhs as? E) == lhs
+}
+
+// Free operators rather than `Equatable` conformances: the types are only comparable for tests, with
+// errors compared by `sameError(_:_:)`.
+
+func == (lhs: TestStateMachine.Completion, rhs: TestStateMachine.Completion) -> Bool {
+    switch (lhs, rhs) {
+    case (.succeed(let lhs), .succeed(let rhs)):
+        lhs == rhs
+    case (.reject(let lhsPromise, let lhsError), .reject(let rhsPromise, let rhsError)),
+        (.fail(let lhsPromise, let lhsError), .fail(let rhsPromise, let rhsError)):
+        lhsPromise == rhsPromise && sameError(lhsError, rhsError)
+    case (.succeed, _), (.reject, _), (.fail, _):
+        false
+    }
+}
+
+func == (lhs: TestStateMachine.Effects, rhs: TestStateMachine.Effects) -> Bool {
+    lhs.writes == rhs.writes && lhs.completions.elementsEqual(rhs.completions, by: ==)
+        && lhs.forward == rhs.forward && sameError(lhs.fault?.error, rhs.fault?.error)
+        && lhs.fault?.orphanedPromise == rhs.fault?.orphanedPromise
 }
 
 struct ClientStateMachineTests {
@@ -26,61 +106,49 @@ struct ClientStateMachineTests {
     func normalWorkflow() {
         var stateMachine = makeStateMachine()
         // NOOP
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK")))))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK"))))).hasError)
 
         // LOGIN one continuation
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(
+        #expect(
+            !stateMachine.sendCommand(
                 .tagged(.init(tag: "A3", command: .login(username: "å", password: "hey")))
-            )
-        }
-        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("OK")) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A3", state: .no(.init(text: "Invalid")))))
-        }
+            ).hasError
+        )
+        #expect(!stateMachine.receiveContinuationRequest(.data("OK")).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A3", state: .no(.init(text: "Invalid"))))).hasError)
 
         // LOGIN two continuations
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(
+        #expect(
+            !stateMachine.sendCommand(
                 .tagged(.init(tag: "A3", command: .login(username: "å", password: "ß")))
-            )
-        }
-        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("OK")) }
-        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("OK")) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A3", state: .no(.init(text: "Invalid")))))
-        }
+            ).hasError
+        )
+        #expect(!stateMachine.receiveContinuationRequest(.data("OK")).hasError)
+        #expect(!stateMachine.receiveContinuationRequest(.data("OK")).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A3", state: .no(.init(text: "Invalid"))))).hasError)
 
         // IDLE
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart))) }
-        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.responseText(.init(text: "OK"))) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.idleDone) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(text: "OK")))))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart))).hasError)
+        #expect(!stateMachine.receiveContinuationRequest(.responseText(.init(text: "OK"))).hasError)
+        #expect(!stateMachine.sendCommand(.idleDone).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(text: "OK"))))).hasError)
 
         // SELECT
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(.tagged(.init(tag: "A5", command: .select(.inbox, []))))
-        }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A5", state: .ok(.init(text: "OK")))))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A5", command: .select(.inbox, [])))).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A5", state: .ok(.init(text: "OK"))))).hasError)
 
         // APPEND
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.start(tag: "A4", appendingTo: .inbox))) }
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(
+        #expect(!stateMachine.sendCommand(.append(.start(tag: "A4", appendingTo: .inbox))).hasError)
+        #expect(
+            !stateMachine.sendCommand(
                 .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 10))))
-            )
-        }
-        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("OK")) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.messageBytes("0123456789"))) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.endMessage)) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.finish)) }
+            ).hasError
+        )
+        #expect(!stateMachine.receiveContinuationRequest(.data("OK")).hasError)
+        #expect(!stateMachine.sendCommand(.append(.messageBytes("0123456789"))).hasError)
+        #expect(!stateMachine.sendCommand(.append(.endMessage)).hasError)
+        #expect(!stateMachine.sendCommand(.append(.finish)).hasError)
     }
 
     // send a command that requires chunking
@@ -92,82 +160,72 @@ struct ClientStateMachineTests {
         let command = TaggedCommand(tag: "A1", command: .login(username: "å", password: "ß"))
 
         // send the command, the state machine should tell us to send the first chunk
-        var result: OutgoingChunk?
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.tagged(command))?.chunk }
-        #expect(result?.bytes == "A1 LOGIN {2}\r\n")
+        #expect(stateMachine.sendCommand(.tagged(command)).writes.map(\.bytes) == ["A1 LOGIN {2}\r\n"])
 
         // receive a continuation, we should then send another chunk
-        var action: ClientStateMachine.ContinuationRequestAction!
-        #expect(throws: Never.self) { action = try stateMachine.receiveContinuationRequest(.data("OK")) }
-        #expect(action == .sendChunks([.init(bytes: "å {2}\r\n", promise: nil, shouldSucceedPromise: false)]))
+        #expect(
+            stateMachine.receiveContinuationRequest(.data("OK"))
+                == Effects(
+                    writes: [.init(bytes: "å {2}\r\n", promise: nil, shouldSucceedPromise: false)],
+                    forward: .continuationRequest
+                )
+        )
 
         // receive a continuation again
-        #expect(throws: Never.self) { action = try stateMachine.receiveContinuationRequest(.data("OK")) }
-        #expect(action == .sendChunks([.init(bytes: "ß\r\n", promise: nil, shouldSucceedPromise: true)]))
+        #expect(
+            stateMachine.receiveContinuationRequest(.data("OK"))
+                == Effects(
+                    writes: [.init(bytes: "ß\r\n", promise: nil, shouldSucceedPromise: true)],
+                    forward: .continuationRequest
+                )
+        )
 
         // this time we expect a tagged response, so let's send one
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK")))))
-        }
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK"))))).hasError)
     }
 
     @Test("chunking multiple commands")
-    func chunkingMultipleCommands() throws {
+    func chunkingMultipleCommands() {
         var stateMachine = makeStateMachine()
         let command = TaggedCommand(tag: "A1", command: .login(username: "å", password: "pass"))
 
-        var result1: OutgoingChunk?
-        #expect(throws: Never.self) { result1 = try stateMachine.sendCommand(.tagged(command))?.chunk }
-        #expect(result1!.bytes == "A1 LOGIN {2}\r\n")
+        #expect(stateMachine.sendCommand(.tagged(command)).writes.map(\.bytes) == ["A1 LOGIN {2}\r\n"])
 
         // We haven't yet continued the first command
         // so we shouldn't get anything back here.
-        var result2: OutgoingChunk?
-        #expect(throws: Never.self) {
-            result2 = try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)))?.chunk
-        }
-        #expect(result2 == nil)
-        #expect(try stateMachine.flush() == [])
+        #expect(stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).isEmpty)
+        #expect(stateMachine.flush().isEmpty)
 
-        var result3: ClientStateMachine.ContinuationRequestAction!
-        #expect(throws: Never.self) { result3 = try stateMachine.receiveContinuationRequest(.data("OK")) }
         #expect(
-            result3
-                == .sendChunks([
-                    .init(bytes: "å \"pass\"\r\n", promise: nil, shouldSucceedPromise: true),
-                    .init(bytes: "A2 NOOP\r\n", promise: nil, shouldSucceedPromise: true),
-                ])
+            stateMachine.receiveContinuationRequest(.data("OK"))
+                == Effects(
+                    writes: [
+                        .init(bytes: "å \"pass\"\r\n", promise: nil, shouldSucceedPromise: true),
+                        .init(bytes: "A2 NOOP\r\n", promise: nil, shouldSucceedPromise: true),
+                    ],
+                    forward: .continuationRequest
+                )
         )
     }
 
     @Test("multiple commands can run concurrently")
     func multipleCommandsCanRunConcurrently() {
         var stateMachine = makeStateMachine()
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A4", command: .noop))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(text: "OK")))))
-        }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A4", state: .ok(.init(text: "OK")))))
-        }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK")))))
-        }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A3", state: .ok(.init(text: "OK")))))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))).hasError)
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).hasError)
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))).hasError)
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A4", command: .noop))).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(text: "OK"))))).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A4", state: .ok(.init(text: "OK"))))).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK"))))).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A3", state: .ok(.init(text: "OK"))))).hasError)
     }
 
     @Test("duplicate tag throws")
     func duplicateTagThrows() {
         var stateMachine = makeStateMachine()
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))) }
-        #expect(throws: DuplicateCommandTag.self) {
-            try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop)))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))).hasError)
+        #expect(stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))).rejection is DuplicateCommandTag)
     }
 
     @Test("receiving untagged while expecting literal continuation request")
@@ -175,9 +233,7 @@ struct ClientStateMachineTests {
         var stateMachine = makeStateMachine()
         let command = TaggedCommand(tag: "A1", command: .select(MailboxName("äÿ"), []))
 
-        var result1: OutgoingChunk?
-        #expect(throws: Never.self) { result1 = try stateMachine.sendCommand(.tagged(command))?.chunk }
-        #expect(result1!.bytes == "A1 SELECT {4}\r\n")
+        #expect(stateMachine.sendCommand(.tagged(command)).writes.map(\.bytes) == ["A1 SELECT {4}\r\n"])
 
         // At this point, we're waiting for a Continuation Request from the server.
         // But we may end up getting an untagged response first.
@@ -188,36 +244,29 @@ struct ClientStateMachineTests {
         // C: äÿ
         // ```
 
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.untagged(.messageData(.expunge(3))))
-        }
-        var resultAction: ClientStateMachine.ContinuationRequestAction!
-        #expect(throws: Never.self) {
-            resultAction = try stateMachine.receiveContinuationRequest(.data("Ready for literal data"))
-        }
+        #expect(!stateMachine.receiveResponse(.untagged(.messageData(.expunge(3)))).hasError)
         #expect(
-            resultAction
-                == .sendChunks([
-                    .init(bytes: "äÿ\r\n", promise: nil, shouldSucceedPromise: true)
-                ])
+            stateMachine.receiveContinuationRequest(.data("Ready for literal data"))
+                == Effects(
+                    writes: [.init(bytes: "äÿ\r\n", promise: nil, shouldSucceedPromise: true)],
+                    forward: .continuationRequest
+                )
         )
     }
 
     @Test("receiving tagged while expecting literal continuation request")
     func receivingTaggedWhileExpectingLiteralContinuationRequest() {
         var stateMachine = makeStateMachine()
-        var result: OutgoingChunk?
 
         // Send a command that we can complete later:
-        #expect(throws: Never.self) {
-            result = try stateMachine.sendCommand(.tagged(.init(tag: "B2", command: .expunge)))?.chunk
-        }
-        #expect(result!.bytes == "B2 EXPUNGE\r\n")
+        #expect(
+            stateMachine.sendCommand(.tagged(.init(tag: "B2", command: .expunge))).writes.map(\.bytes)
+                == ["B2 EXPUNGE\r\n"]
+        )
 
         // Now send a command that will drop us into "expecting literal Continuation Request":
         let command = TaggedCommand(tag: "A1", command: .select(MailboxName("äÿ"), []))
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.tagged(command))?.chunk }
-        #expect(result!.bytes == "A1 SELECT {4}\r\n")
+        #expect(stateMachine.sendCommand(.tagged(command)).writes.map(\.bytes) == ["A1 SELECT {4}\r\n"])
 
         // At this point, we're waiting for a Continuation Request from the server.
         // But we may end up getting a (tagged) command completion first:
@@ -228,32 +277,27 @@ struct ClientStateMachineTests {
         // C: äÿ
         // ```
 
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(
-                .tagged(.init(tag: "B2", state: .ok(.init(text: "EXPUNGE completed"))))
-            )
-        }
-        var resultAction: ClientStateMachine.ContinuationRequestAction!
-        #expect(throws: Never.self) {
-            resultAction = try stateMachine.receiveContinuationRequest(.data("Ready for literal data"))
-        }
         #expect(
-            resultAction
-                == .sendChunks([
-                    .init(bytes: "äÿ\r\n", promise: nil, shouldSucceedPromise: true)
-                ])
+            !stateMachine.receiveResponse(
+                .tagged(.init(tag: "B2", state: .ok(.init(text: "EXPUNGE completed"))))
+            ).hasError
+        )
+        #expect(
+            stateMachine.receiveContinuationRequest(.data("Ready for literal data"))
+                == Effects(
+                    writes: [.init(bytes: "äÿ\r\n", promise: nil, shouldSucceedPromise: true)],
+                    forward: .continuationRequest
+                )
         )
     }
 
     @Test("receiving tagged for current command while expecting literal continuation request")
     func receivingTaggedForCurrentCommandWhileExpectingLiteralContinuationRequest() {
         var stateMachine = makeStateMachine()
-        var result: OutgoingChunk?
 
         // Send a command that will drop us into "expecting literal Continuation Request":
         let command = TaggedCommand(tag: "A1", command: .select(MailboxName("äÿ"), []))
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.tagged(command))?.chunk }
-        #expect(result!.bytes == "A1 SELECT {4}\r\n")
+        #expect(stateMachine.sendCommand(.tagged(command)).writes.map(\.bytes) == ["A1 SELECT {4}\r\n"])
 
         // If we receive a (tagged) completion for the current command, we need to throw an error:
         // ```
@@ -261,9 +305,10 @@ struct ClientStateMachineTests {
         // S: A1 OK Completed
         // ```
 
-        #expect(throws: (any Error).self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "Completed")))))
-        }
+        #expect(
+            stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "Completed"))))).fault?.error
+                is UnexpectedResponse
+        )
     }
 }
 
@@ -274,48 +319,41 @@ extension ClientStateMachineTests {
     func idleWorkflowNormal() {
         var stateMachine = makeStateMachine()
         // set up the state machine, show we can send a command
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK")))))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK"))))).hasError)
 
         // 1. start idle
         // 2. server confirms idle
         // 3. end idle
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveContinuationRequest(.responseText(.init(text: "IDLE started")))
-        }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.idleDone) }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart))).hasError)
+        #expect(!stateMachine.receiveContinuationRequest(.responseText(.init(text: "IDLE started"))).hasError)
+        #expect(!stateMachine.sendCommand(.idleDone).hasError)
 
         // state machine should have reset, so we can send a normal command again
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))) }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))).hasError)
     }
 
     @Test("a tagged response after the IDLE confirmation is an error")
     func taggedResponseWhileIdlingIsAnError() {
         var stateMachine = makeStateMachine()
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling")))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
+        #expect(!stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling"))).hasError)
 
         // After its `+`, the server must wait for DONE (RFC 2177 §3).
-        #expect(throws: UnexpectedResponse.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "IDLE terminated")))))
-        }
+        #expect(
+            stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "IDLE terminated"))))).fault?.error
+                is UnexpectedResponse
+        )
         #expect(stateMachine.state == .error)
     }
 
     @Test("a fatal response during IDLE is an error")
     func fatalWhileIdlingIsAnError() {
         var stateMachine = makeStateMachine()
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling")))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
+        #expect(!stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling"))).hasError)
 
-        #expect(throws: UnexpectedResponse.self) { try stateMachine.receiveResponse(.fatal(.init(text: "Autologout"))) }
+        #expect(stateMachine.receiveResponse(.fatal(.init(text: "Autologout"))).fault?.error is UnexpectedResponse)
         #expect(stateMachine.state == .error)
     }
 
@@ -326,21 +364,21 @@ extension ClientStateMachineTests {
             .bad(.init(text: "IDLE not permitted")),
         ]
     )
-    func rejectedIdleAbsorbsOneDone(rejection: TaggedResponse.State) throws {
+    func rejectedIdleAbsorbsOneDone(rejection: TaggedResponse.State) {
         var stateMachine = makeStateMachine()
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
 
-        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: rejection))) == [])
+        #expect(
+            stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: rejection))) == Effects(forward: .response)
+        )
         #expect(stateMachine.state == .idleRejected)
 
         // The server never sent `+`, so it isn't waiting for DONE: nothing to write.
-        let loop = EmbeddedEventLoop()
-        let done = loop.makePromise(of: Void.self)
-        #expect(try stateMachine.sendCommand(.idleDone, promise: done) == .succeed(done))
+        let done = 1
+        #expect(stateMachine.sendCommand(.idleDone, promise: done) == Effects(completions: [.succeed(done)]))
         #expect(stateMachine.state == .expectingNormalResponse)
-        done.succeed()
 
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.idleDone) }
+        #expect(stateMachine.sendCommand(.idleDone).rejection is InvalidCommandForState)
     }
 
     @Test(
@@ -350,172 +388,167 @@ extension ClientStateMachineTests {
             .append(.start(tag: "A2", appendingTo: .inbox)),
         ]
     )
-    func commandAfterRejectedIdleEndsDoneTolerance(command: CommandStreamPart) throws {
+    func commandAfterRejectedIdleEndsDoneTolerance(command: CommandStreamPart) {
         var stateMachine = makeStateMachine()
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
-        _ = try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "IDLE not permitted")))))
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
+        _ = stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "IDLE not permitted")))))
         #expect(stateMachine.state == .idleRejected)
 
-        #expect(try stateMachine.sendCommand(command)?.chunk != nil)
+        #expect(stateMachine.sendCommand(command).writes.count == 1)
         #expect(stateMachine.state != .idleRejected)
     }
 
     @Test("a continuation request after a rejected IDLE is an error")
-    func continuationAfterRejectedIdleIsAnError() throws {
+    func continuationAfterRejectedIdleIsAnError() {
         var stateMachine = makeStateMachine()
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
-        _ = try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "IDLE not permitted")))))
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
+        _ = stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "IDLE not permitted")))))
 
-        #expect(throws: UnexpectedContinuationRequest.self) {
-            try stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling")))
-        }
+        #expect(
+            stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling"))).fault?.error
+                is UnexpectedContinuationRequest
+        )
         #expect(stateMachine.state == .error)
     }
 
     @Test("DONE sent before the IDLE confirmation is held until it arrives")
-    func doneBeforeConfirmationIsHeld() throws {
+    func doneBeforeConfirmationIsHeld() {
         var stateMachine = makeStateMachine()
-        let loop = EmbeddedEventLoop()
-        let done = loop.makePromise(of: Void.self)
-        let noop = loop.makePromise(of: Void.self)
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
+        let done = 1
+        let noop = 2
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
 
         // DONE answers the server's `+`, so it — and anything behind it — has to wait.
-        #expect(try stateMachine.sendCommand(.idleDone, promise: done) == nil)
-        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: noop) == nil)
-        #expect(try stateMachine.flush() == [])
+        #expect(stateMachine.sendCommand(.idleDone, promise: done).isEmpty)
+        #expect(stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: noop).isEmpty)
+        #expect(stateMachine.flush().isEmpty)
 
         #expect(
-            try stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling")))
-                == .fireIdleStarted([
-                    .init(bytes: "DONE\r\n", promise: done, shouldSucceedPromise: true),
-                    .init(bytes: "A2 NOOP\r\n", promise: noop, shouldSucceedPromise: true),
-                ])
+            stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling")))
+                == Effects(
+                    writes: [
+                        .init(bytes: "DONE\r\n", promise: done, shouldSucceedPromise: true),
+                        .init(bytes: "A2 NOOP\r\n", promise: noop, shouldSucceedPromise: true),
+                    ],
+                    forward: .idleStarted
+                )
         )
         #expect(stateMachine.state == .expectingNormalResponse)
-        done.succeed()
-        noop.succeed()
 
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "IDLE terminated")))))
-        }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(text: "NOOP completed")))))
-        }
+        #expect(
+            !stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "IDLE terminated")))))
+                .hasError
+        )
+        #expect(
+            !stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(text: "NOOP completed"))))).hasError
+        )
     }
 
     @Test("an unflushed DONE queued behind an IDLE that is then rejected is dropped")
-    func unflushedDoneForRejectedIdleIsDropped() throws {
+    func unflushedDoneForRejectedIdleIsDropped() {
         var stateMachine = makeStateMachine()
-        let loop = EmbeddedEventLoop()
-        let done = loop.makePromise(of: Void.self)
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
+        let done = 1
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
 
         // No `flush()`: the DONE sits behind the mark.
-        #expect(try stateMachine.sendCommand(.idleDone, promise: done) == nil)
+        #expect(stateMachine.sendCommand(.idleDone, promise: done).isEmpty)
 
         // Dropped all the same: its promise succeeds and nothing is written.
         #expect(
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "IDLE not permitted")))))
-                == [.succeed(done)]
+            stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "IDLE not permitted")))))
+                == Effects(completions: [.succeed(done)], forward: .response)
         )
         #expect(stateMachine.state == .expectingNormalResponse)
-        done.succeed()
-        #expect(try stateMachine.flush() == [])
+        #expect(stateMachine.flush().isEmpty)
     }
 
     @Test("channelInactive after a rejected IDLE returns the pending promises")
-    func channelInactiveAfterRejectedIdleReturnsPendingPromises() throws {
+    func channelInactiveAfterRejectedIdleReturnsPendingPromises() {
         var stateMachine = makeStateMachine()
-        let loop = EmbeddedEventLoop()
-        let noop = loop.makePromise(of: Void.self)
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
+        let noop = 2
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
 
         // Unflushed, so it is still queued when the rejection arrives.
-        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: noop) == nil)
+        #expect(stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: noop).isEmpty)
         #expect(
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "IDLE not permitted")))))
-                == []
+            stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "IDLE not permitted")))))
+                == Effects(forward: .response)
         )
         #expect(stateMachine.state == .idleRejected)
 
-        #expect(stateMachine.channelInactive() == [noop])
+        #expect(
+            stateMachine.channelInactive() == Effects(completions: [.fail(noop, ChannelError.ioOnClosedChannel)])
+        )
         #expect(stateMachine.state == .error)
-        noop.succeed()
     }
 
     @Test("DONE held for an IDLE that is then rejected is dropped")
-    func heldDoneForRejectedIdleIsDropped() throws {
+    func heldDoneForRejectedIdleIsDropped() {
         var stateMachine = makeStateMachine()
-        let loop = EmbeddedEventLoop()
-        let done = loop.makePromise(of: Void.self)
-        let noop = loop.makePromise(of: Void.self)
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
-        #expect(try stateMachine.sendCommand(.idleDone, promise: done) == nil)
-        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: noop) == nil)
-        #expect(try stateMachine.flush() == [])
+        let done = 1
+        let noop = 2
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
+        #expect(stateMachine.sendCommand(.idleDone, promise: done).isEmpty)
+        #expect(stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: noop).isEmpty)
+        #expect(stateMachine.flush().isEmpty)
 
         // The held DONE is done with; the command behind it goes out.
         #expect(
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "IDLE not permitted")))))
-                == [
-                    .succeed(done),
-                    .write(.init(bytes: "A2 NOOP\r\n", promise: noop, shouldSucceedPromise: true)),
-                ]
+            stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "IDLE not permitted")))))
+                == Effects(
+                    writes: [.init(bytes: "A2 NOOP\r\n", promise: noop, shouldSucceedPromise: true)],
+                    completions: [.succeed(done)],
+                    forward: .response
+                )
         )
         #expect(stateMachine.state == .expectingNormalResponse)
-        done.succeed()
-        noop.succeed()
 
         // The held DONE was the one DONE a rejected IDLE absorbs.
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.idleDone) }
+        #expect(stateMachine.sendCommand(.idleDone).rejection is InvalidCommandForState)
     }
 
     @Test("a second DONE after a client-ended idle is still out of context")
     func secondDoneAfterClientEndedIdleThrows() {
         var stateMachine = makeStateMachine()
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveContinuationRequest(.responseText(.init(text: "IDLE started")))
-        }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.idleDone) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "IDLE terminated")))))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
+        #expect(!stateMachine.receiveContinuationRequest(.responseText(.init(text: "IDLE started"))).hasError)
+        #expect(!stateMachine.sendCommand(.idleDone).hasError)
+        #expect(
+            !stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "IDLE terminated")))))
+                .hasError
+        )
 
         // Only a rejected IDLE absorbs a DONE.
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.idleDone) }
+        #expect(stateMachine.sendCommand(.idleDone).rejection is InvalidCommandForState)
     }
 
     @Test("idle workflow with notifications before the confirmation")
     func idleWorkflowUntaggedBeforeConfirmation() {
         var stateMachine = makeStateMachine()
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
-        #expect(throws: Never.self) { try stateMachine.receiveResponse(.untagged(.mailboxData(.exists(3)))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveContinuationRequest(.responseText(.init(text: "IDLE started")))
-        }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.idleDone) }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
+        #expect(!stateMachine.receiveResponse(.untagged(.mailboxData(.exists(3)))).hasError)
+        #expect(!stateMachine.receiveContinuationRequest(.responseText(.init(text: "IDLE started"))).hasError)
+        #expect(!stateMachine.sendCommand(.idleDone).hasError)
         #expect(stateMachine.state == .expectingNormalResponse)
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "IDLE terminated")))))
-        }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) }
+        #expect(
+            !stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "IDLE terminated")))))
+                .hasError
+        )
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).hasError)
     }
 
     @Test("idle workflow multiple continuation requests")
     func idleWorkflowMultipleContinuationRequests() {
         var stateMachine = makeStateMachine()
         // set up the state machine to idle
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveContinuationRequest(.responseText(.init(text: "IDLE started")))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))).hasError)
+        #expect(!stateMachine.receiveContinuationRequest(.responseText(.init(text: "IDLE started"))).hasError)
 
         // machine is idle, so sending a different command should throw
-        #expect(throws: UnexpectedContinuationRequest.self) {
-            try stateMachine.receiveContinuationRequest(.responseText(.init(text: "IDLE started")))
-        }
+        #expect(
+            stateMachine.receiveContinuationRequest(.responseText(.init(text: "IDLE started"))).fault?.error
+                is UnexpectedContinuationRequest
+        )
     }
 }
 
@@ -526,84 +559,81 @@ extension ClientStateMachineTests {
     func authenticationWorkflowNormal() {
         var stateMachine = makeStateMachine()
         // set up the state machine, show we can send a command
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK")))))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK"))))).hasError)
 
         // 1. start authenticating
         // 2. a couple of challenges back and forth
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(
+        #expect(
+            !stateMachine.sendCommand(
                 .tagged(.init(tag: "A2", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
-            )
-        }
-        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("c1")) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
-        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("c2")) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.continuationResponse("r2")) }
+            ).hasError
+        )
+        #expect(!stateMachine.receiveContinuationRequest(.data("c1")).hasError)
+        #expect(!stateMachine.sendCommand(.continuationResponse("r1")).hasError)
+        #expect(!stateMachine.receiveContinuationRequest(.data("c2")).hasError)
+        #expect(!stateMachine.sendCommand(.continuationResponse("r2")).hasError)
 
         // finish authenticating
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(code: nil, text: "OK")))))
-        }
+        #expect(
+            !stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(code: nil, text: "OK"))))).hasError
+        )
 
         // state machine should have reset, so we can send a normal command again
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))) }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))).hasError)
     }
 
     @Test("authentication workflow normal no challenges")
     func authenticationWorkflowNormalNoChallenges() {
         var stateMachine = makeStateMachine()
         // set up the state machine, show we can send a command
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))) }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK")))))
-        }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop))).hasError)
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK"))))).hasError)
 
         // 1. start authenticating
         // 2. server immediately confirms
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(
+        #expect(
+            !stateMachine.sendCommand(
                 .tagged(.init(tag: "A2", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
-            )
-        }
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(code: nil, text: "OK")))))
-        }
+            ).hasError
+        )
+        #expect(
+            !stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(code: nil, text: "OK"))))).hasError
+        )
 
         // state machine should have reset, so we can send a normal command again
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))) }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))).hasError)
     }
 
     @Test("authentication workflow untagged")
     func authenticationWorkflowUntagged() {
         var stateMachine = makeStateMachine()
         // set up the state machine to authenticate
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(
+        #expect(
+            !stateMachine.sendCommand(
                 .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
-            )
-        }
+            ).hasError
+        )
 
         // machine is authenticating, so sending an untagged response should be ignored
-        #expect(throws: Never.self) { try stateMachine.receiveResponse(.untagged(.enableData([.metadata]))) }
+        #expect(!stateMachine.receiveResponse(.untagged(.enableData([.metadata]))).hasError)
     }
 
     @Test("authentication workflow unexpected response")
     func authenticationWorkflowUnexpectedResponse() {
         var stateMachine = makeStateMachine()
         // set up the state machine to authenticate
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(
+        #expect(
+            !stateMachine.sendCommand(
                 .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
-            )
-        }
+            ).hasError
+        )
 
         // machine is authenticating, so sending idle started should throw
-        #expect(throws: UnexpectedResponse.self) {
-            try stateMachine.receiveResponse(.idleStarted)
-        }
+        #expect(
+            stateMachine.receiveResponse(.idleStarted).fault?.error
+                is UnexpectedResponse
+        )
     }
 
     @Test("sending a continuation response while expecting a normal response throws instead of crashing")
@@ -612,34 +642,32 @@ extension ClientStateMachineTests {
         // untrusted bytes) must not crash the process. A fresh state machine is in
         // `.expectingNormalResponse`, where this command is invalid.
         var stateMachine = makeStateMachine()
-        #expect(throws: InvalidCommandForState.self) {
-            try stateMachine.sendCommand(.continuationResponse("spurious"))
-        }
+        #expect(
+            stateMachine.sendCommand(.continuationResponse("spurious")).rejection
+                is InvalidCommandForState
+        )
     }
 
     @Test("sending idleDone while expecting a normal response throws instead of crashing")
     func sendingIdleDoneWhileExpectingNormalResponseThrows() {
         // Likewise, an out-of-context `.idleDone` must throw rather than hit a precondition.
         var stateMachine = makeStateMachine()
-        #expect(throws: InvalidCommandForState.self) {
-            try stateMachine.sendCommand(.idleDone)
-        }
+        #expect(
+            stateMachine.sendCommand(.idleDone).rejection
+                is InvalidCommandForState
+        )
     }
 }
 
 // MARK: - Append
 
+/// Expects `effects` to write `expected`, and do nothing else.
 private func expectOutgoingChunk(
-    _ expected: OutgoingChunk,
-    _ closure: @autoclosure () throws -> OutboundAction?,
+    _ expected: OutgoingChunk<Int>,
+    _ effects: Effects,
     sourceLocation: SourceLocation = #_sourceLocation
 ) {
-    var result: OutgoingChunk?
-    #expect(throws: Never.self) { result = try closure()?.chunk }
-
-    #expect(expected.promise?.futureResult === result?.promise?.futureResult, sourceLocation: sourceLocation)
-    #expect(expected.bytes == result?.bytes, sourceLocation: sourceLocation)
-    #expect(expected.shouldSucceedPromise == result?.shouldSucceedPromise, sourceLocation: sourceLocation)
+    #expect(effects == Effects(writes: [expected]), sourceLocation: sourceLocation)
 }
 
 extension ClientStateMachineTests {
@@ -649,190 +677,171 @@ extension ClientStateMachineTests {
         // start the append command
         expectOutgoingChunk(
             .init(bytes: "A1 APPEND \"INBOX\"", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+            stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
         )
 
         // append a message
         expectOutgoingChunk(
             .init(bytes: " {10}\r\n", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(
+            stateMachine.sendCommand(
                 .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 10))))
             )
         )
-        var action: ClientStateMachine.ContinuationRequestAction!
-        #expect(throws: Never.self) {
-            action = try stateMachine.receiveContinuationRequest(.data("ready2"))
-        }
-        #expect(action == .sendChunks([]))
+        #expect(stateMachine.receiveContinuationRequest(.data("ready2")) == Effects(forward: .continuationRequest))
         expectOutgoingChunk(
             .init(bytes: "01234", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.messageBytes("01234")))
+            stateMachine.sendCommand(.append(.messageBytes("01234")))
         )
         expectOutgoingChunk(
             .init(bytes: "56789", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.messageBytes("56789")))
+            stateMachine.sendCommand(.append(.messageBytes("56789")))
         )
         expectOutgoingChunk(
             .init(bytes: "", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.endMessage))
+            stateMachine.sendCommand(.append(.endMessage))
         )
 
         // catenate some urls and a message
         expectOutgoingChunk(
             .init(bytes: " CATENATE (", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.beginCatenate(options: .init())))
+            stateMachine.sendCommand(.append(.beginCatenate(options: .init())))
         )
         expectOutgoingChunk(
             .init(bytes: "URL \"url1\"", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.catenateURL("url1")))
+            stateMachine.sendCommand(.append(.catenateURL("url1")))
         )
         expectOutgoingChunk(
             .init(bytes: " URL \"url2\"", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.catenateURL("url2")))
+            stateMachine.sendCommand(.append(.catenateURL("url2")))
         )
         expectOutgoingChunk(
             .init(bytes: " TEXT {10}\r\n", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.catenateData(.begin(size: 10))))
+            stateMachine.sendCommand(.append(.catenateData(.begin(size: 10))))
         )
-        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("ready2")) }
+        #expect(!stateMachine.receiveContinuationRequest(.data("ready2")).hasError)
         expectOutgoingChunk(
             .init(bytes: "01234", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.catenateData(.bytes("01234"))))
+            stateMachine.sendCommand(.append(.catenateData(.bytes("01234"))))
         )
         expectOutgoingChunk(
             .init(bytes: "56789", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.catenateData(.bytes("56789"))))
+            stateMachine.sendCommand(.append(.catenateData(.bytes("56789"))))
         )
         expectOutgoingChunk(
             .init(bytes: "", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.catenateData(.end)))
+            stateMachine.sendCommand(.append(.catenateData(.end)))
         )
         expectOutgoingChunk(
             .init(bytes: ")", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.endCatenate))
+            stateMachine.sendCommand(.append(.endCatenate))
         )
 
         // show that we can finish the append command, and then send another different command
         expectOutgoingChunk(
             .init(bytes: "\r\n", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.finish))
+            stateMachine.sendCommand(.append(.finish))
         )
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "OK")))))
-        }
+        #expect(
+            !stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "OK"))))).hasError
+        )
         expectOutgoingChunk(
             .init(bytes: "A2 NOOP\r\n", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)))
+            stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)))
         )
     }
 
     @Test("append workflow receiving untagged responses")
-    func appendWorkflowReceivingUntaggedResponses() throws {
+    func appendWorkflowReceivingUntaggedResponses() {
         var stateMachine = makeStateMachine()
         // start the append command
         expectOutgoingChunk(
             .init(bytes: "A1 APPEND \"INBOX\"", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+            stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
         )
 
         // append a message
         expectOutgoingChunk(
             .init(bytes: " {10}\r\n", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(
+            stateMachine.sendCommand(
                 .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 10))))
             )
         )
-        var action: ClientStateMachine.ContinuationRequestAction!
-        #expect(throws: Never.self) {
-            action = try stateMachine.receiveContinuationRequest(.data("ready2"))
-        }
-        #expect(action == .sendChunks([]))
+        #expect(stateMachine.receiveContinuationRequest(.data("ready2")) == Effects(forward: .continuationRequest))
         expectOutgoingChunk(
             .init(bytes: "0123456789", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.messageBytes("0123456789")))
+            stateMachine.sendCommand(.append(.messageBytes("0123456789")))
         )
         expectOutgoingChunk(
             .init(bytes: "", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.endMessage))
+            stateMachine.sendCommand(.append(.endMessage))
         )
 
         // Send an untagged EXISTS:
-        _ = try stateMachine.receiveResponse(.untagged(.mailboxData(.exists(5_732))))
+        _ = stateMachine.receiveResponse(.untagged(.mailboxData(.exists(5_732))))
 
         // Finish the append command, and then send another different command
         expectOutgoingChunk(
             .init(bytes: "\r\n", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.append(.finish))
+            stateMachine.sendCommand(.append(.finish))
         )
 
         // Send an untagged RECENT:
-        _ = try stateMachine.receiveResponse(.untagged(.mailboxData(.recent(0))))
+        _ = stateMachine.receiveResponse(.untagged(.mailboxData(.recent(0))))
 
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "OK")))))
-        }
+        #expect(
+            !stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "OK"))))).hasError
+        )
         expectOutgoingChunk(
             .init(bytes: "A2 NOOP\r\n", promise: nil, shouldSucceedPromise: true),
-            try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)))
+            stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)))
         )
     }
 
     @Test("append preloading")
-    func appendPreloading() throws {
+    func appendPreloading() {
         var stateMachine = makeStateMachine()
-        var result: OutgoingChunk?
-        #expect(throws: Never.self) {
-            result = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))?.chunk
-        }
-        #expect(result == .init(bytes: "A1 APPEND \"INBOX\"", promise: nil, shouldSucceedPromise: true))
+        #expect(
+            stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+                == Effects(writes: [.init(bytes: "A1 APPEND \"INBOX\"", promise: nil, shouldSucceedPromise: true)])
+        )
 
-        #expect(throws: Never.self) {
-            result = try stateMachine.sendCommand(
+        #expect(
+            stateMachine.sendCommand(
                 .append(.beginMessage(message: .init(options: .none, data: .init(byteCount: 5))))
-            )?.chunk
-        }
-        #expect(result == .init(bytes: " {5}\r\n", promise: nil, shouldSucceedPromise: true))
+            ) == Effects(writes: [.init(bytes: " {5}\r\n", promise: nil, shouldSucceedPromise: true)])
+        )
 
         // We'll now enqueue a lot of CommandStreamPart that can't be sent onto the wire, yet,
         // because we're still waiting for the Continuation Request from the server:
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.messageBytes("0")))?.chunk }
-        #expect(result == nil)
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.messageBytes("1")))?.chunk }
-        #expect(result == nil)
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.messageBytes("2")))?.chunk }
-        #expect(result == nil)
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.messageBytes("3")))?.chunk }
-        #expect(result == nil)
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.messageBytes("4")))?.chunk }
-        #expect(result == nil)
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.endMessage))?.chunk }
-        #expect(result == nil)
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.finish))?.chunk }
-        #expect(result == nil)
-        #expect(try stateMachine.flush() == [])
+        #expect(stateMachine.sendCommand(.append(.messageBytes("0"))).isEmpty)
+        #expect(stateMachine.sendCommand(.append(.messageBytes("1"))).isEmpty)
+        #expect(stateMachine.sendCommand(.append(.messageBytes("2"))).isEmpty)
+        #expect(stateMachine.sendCommand(.append(.messageBytes("3"))).isEmpty)
+        #expect(stateMachine.sendCommand(.append(.messageBytes("4"))).isEmpty)
+        #expect(stateMachine.sendCommand(.append(.endMessage)).isEmpty)
+        #expect(stateMachine.sendCommand(.append(.finish)).isEmpty)
+        #expect(stateMachine.flush().isEmpty)
 
         // Now the Continuation Request comes in:
-        var resultAction: ClientStateMachine.ContinuationRequestAction!
-        #expect(throws: Never.self) { resultAction = try stateMachine.receiveContinuationRequest(.data("OK")) }
-
         // We should send the pending chunks at this point:
         #expect(
-            resultAction
-                == .sendChunks([
-                    .init(bytes: "0", promise: nil, shouldSucceedPromise: true),
-                    .init(bytes: "1", promise: nil, shouldSucceedPromise: true),
-                    .init(bytes: "2", promise: nil, shouldSucceedPromise: true),
-                    .init(bytes: "3", promise: nil, shouldSucceedPromise: true),
-                    .init(bytes: "4", promise: nil, shouldSucceedPromise: true),
-                    .init(bytes: "", promise: nil, shouldSucceedPromise: true),
-                    .init(bytes: "\r\n", promise: nil, shouldSucceedPromise: true),
-                ])
+            stateMachine.receiveContinuationRequest(.data("OK"))
+                == Effects(
+                    writes: [
+                        .init(bytes: "0", promise: nil, shouldSucceedPromise: true),
+                        .init(bytes: "1", promise: nil, shouldSucceedPromise: true),
+                        .init(bytes: "2", promise: nil, shouldSucceedPromise: true),
+                        .init(bytes: "3", promise: nil, shouldSucceedPromise: true),
+                        .init(bytes: "4", promise: nil, shouldSucceedPromise: true),
+                        .init(bytes: "", promise: nil, shouldSucceedPromise: true),
+                        .init(bytes: "\r\n", promise: nil, shouldSucceedPromise: true),
+                    ],
+                    forward: .continuationRequest
+                )
         )
 
         // Complete the APPEND command:
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "")))))
-        }
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: ""))))).hasError)
 
         guard
             case .expectingNormalResponse = stateMachine.state
@@ -845,18 +854,16 @@ extension ClientStateMachineTests {
     @Test("append receiving untagged while waiting for continuation request")
     func appendReceivingUntaggedWhileWaitingForContinuationRequest() {
         var stateMachine = makeStateMachine()
-        var result: OutgoingChunk?
-        #expect(throws: Never.self) {
-            result = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))?.chunk
-        }
-        #expect(result == .init(bytes: "A1 APPEND \"INBOX\"", promise: nil, shouldSucceedPromise: true))
+        #expect(
+            stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+                == Effects(writes: [.init(bytes: "A1 APPEND \"INBOX\"", promise: nil, shouldSucceedPromise: true)])
+        )
 
-        #expect(throws: Never.self) {
-            result = try stateMachine.sendCommand(
+        #expect(
+            stateMachine.sendCommand(
                 .append(.beginMessage(message: .init(options: .none, data: .init(byteCount: 6))))
-            )?.chunk
-        }
-        #expect(result == .init(bytes: " {6}\r\n", promise: nil, shouldSucceedPromise: true))
+            ) == Effects(writes: [.init(bytes: " {6}\r\n", promise: nil, shouldSucceedPromise: true)])
+        )
 
         // At this point, we're waiting for a Continuation Request from the server.
         // But we may end up getting an untagged response first.
@@ -867,28 +874,29 @@ extension ClientStateMachineTests {
         // C: foobar
         // ```
 
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.untagged(.messageData(.expunge(3))))
-        }
-        var resultAction: ClientStateMachine.ContinuationRequestAction!
-        #expect(throws: Never.self) {
-            resultAction = try stateMachine.receiveContinuationRequest(.data("Ready for literal data"))
-        }
-        #expect(resultAction == .sendChunks([]))
+        #expect(!stateMachine.receiveResponse(.untagged(.messageData(.expunge(3)))).hasError)
+        #expect(
+            stateMachine.receiveContinuationRequest(.data("Ready for literal data"))
+                == Effects(forward: .continuationRequest)
+        )
 
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.messageBytes("foobar")))?.chunk }
-        #expect(result == .init(bytes: "foobar", promise: nil, shouldSucceedPromise: true))
+        #expect(
+            stateMachine.sendCommand(.append(.messageBytes("foobar")))
+                == Effects(writes: [.init(bytes: "foobar", promise: nil, shouldSucceedPromise: true)])
+        )
 
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.endMessage))?.chunk }
-        #expect(result == .init(bytes: "", promise: nil, shouldSucceedPromise: true))
+        #expect(
+            stateMachine.sendCommand(.append(.endMessage))
+                == Effects(writes: [.init(bytes: "", promise: nil, shouldSucceedPromise: true)])
+        )
 
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.finish))?.chunk }
-        #expect(result == .init(bytes: "\r\n", promise: nil, shouldSucceedPromise: true))
+        #expect(
+            stateMachine.sendCommand(.append(.finish))
+                == Effects(writes: [.init(bytes: "\r\n", promise: nil, shouldSucceedPromise: true)])
+        )
 
         // Complete the APPEND command:
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "")))))
-        }
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: ""))))).hasError)
 
         guard
             case .expectingNormalResponse = stateMachine.state
@@ -901,26 +909,24 @@ extension ClientStateMachineTests {
     @Test("append receiving ttagged while waiting for continuation request")
     func appendReceivingTtaggedWhileWaitingForContinuationRequest() {
         var stateMachine = makeStateMachine()
-        var result: OutgoingChunk?
 
         // Send a command that we can complete later:
-        #expect(throws: Never.self) {
-            result = try stateMachine.sendCommand(.tagged(.init(tag: "B2", command: .expunge)))?.chunk
-        }
-        #expect(result!.bytes == "B2 EXPUNGE\r\n")
+        #expect(
+            stateMachine.sendCommand(.tagged(.init(tag: "B2", command: .expunge))).writes.map(\.bytes)
+                == ["B2 EXPUNGE\r\n"]
+        )
 
         // Now send the APPEND:
-        #expect(throws: Never.self) {
-            result = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))?.chunk
-        }
-        #expect(result == .init(bytes: "A1 APPEND \"INBOX\"", promise: nil, shouldSucceedPromise: true))
+        #expect(
+            stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+                == Effects(writes: [.init(bytes: "A1 APPEND \"INBOX\"", promise: nil, shouldSucceedPromise: true)])
+        )
 
-        #expect(throws: Never.self) {
-            result = try stateMachine.sendCommand(
+        #expect(
+            stateMachine.sendCommand(
                 .append(.beginMessage(message: .init(options: .none, data: .init(byteCount: 6))))
-            )?.chunk
-        }
-        #expect(result == .init(bytes: " {6}\r\n", promise: nil, shouldSucceedPromise: true))
+            ) == Effects(writes: [.init(bytes: " {6}\r\n", promise: nil, shouldSucceedPromise: true)])
+        )
 
         // At this point, we're waiting for a Continuation Request from the server.
         // But we may end up getting an untagged response first.
@@ -931,30 +937,33 @@ extension ClientStateMachineTests {
         // C: foobar
         // ```
 
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(
+        #expect(
+            !stateMachine.receiveResponse(
                 .tagged(.init(tag: "B2", state: .ok(.init(text: "EXPUNGE completed"))))
-            )
-        }
-        var resultAction: ClientStateMachine.ContinuationRequestAction!
-        #expect(throws: Never.self) {
-            resultAction = try stateMachine.receiveContinuationRequest(.data("Ready for literal data"))
-        }
-        #expect(resultAction == .sendChunks([]))
+            ).hasError
+        )
+        #expect(
+            stateMachine.receiveContinuationRequest(.data("Ready for literal data"))
+                == Effects(forward: .continuationRequest)
+        )
 
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.messageBytes("foobar")))?.chunk }
-        #expect(result == .init(bytes: "foobar", promise: nil, shouldSucceedPromise: true))
+        #expect(
+            stateMachine.sendCommand(.append(.messageBytes("foobar")))
+                == Effects(writes: [.init(bytes: "foobar", promise: nil, shouldSucceedPromise: true)])
+        )
 
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.endMessage))?.chunk }
-        #expect(result == .init(bytes: "", promise: nil, shouldSucceedPromise: true))
+        #expect(
+            stateMachine.sendCommand(.append(.endMessage))
+                == Effects(writes: [.init(bytes: "", promise: nil, shouldSucceedPromise: true)])
+        )
 
-        #expect(throws: Never.self) { result = try stateMachine.sendCommand(.append(.finish))?.chunk }
-        #expect(result == .init(bytes: "\r\n", promise: nil, shouldSucceedPromise: true))
+        #expect(
+            stateMachine.sendCommand(.append(.finish))
+                == Effects(writes: [.init(bytes: "\r\n", promise: nil, shouldSucceedPromise: true)])
+        )
 
         // Complete the APPEND command:
-        #expect(throws: Never.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "")))))
-        }
+        #expect(!stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: ""))))).hasError)
 
         guard
             case .expectingNormalResponse = stateMachine.state
@@ -967,17 +976,19 @@ extension ClientStateMachineTests {
     @Test("sending an authentication challenge when unexpected throws")
     func sendingAnAuthenticationChallengeWhenUnexpectedThrows() {
         var stateMachine = makeStateMachine()
-        #expect(throws: UnexpectedResponse.self) {
-            try stateMachine.receiveResponse(.authenticationChallenge("challenge"))
-        }
+        #expect(
+            stateMachine.receiveResponse(.authenticationChallenge("challenge")).fault?.error
+                is UnexpectedResponse
+        )
     }
 
     @Test("sending idle started when unexpected throws")
     func sendingIdleStartedWhenUnexpectedThrows() {
         var stateMachine = makeStateMachine()
-        #expect(throws: UnexpectedResponse.self) {
-            try stateMachine.receiveResponse(.idleStarted)
-        }
+        #expect(
+            stateMachine.receiveResponse(.idleStarted).fault?.error
+                is UnexpectedResponse
+        )
     }
 }
 
@@ -1023,17 +1034,18 @@ extension ClientStateMachineTests {
             .authenticate(mechanism: .gssAPI, initialResponse: nil),
         ]
     )
-    func exclusiveCommandBehindRunningCommandThrows(command: Command) throws {
+    func exclusiveCommandBehindRunningCommandThrows(command: Command) {
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop)))
-        #expect(throws: InvalidCommandForState.self) {
-            try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: command)))
-        }
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop)))
+        #expect(
+            stateMachine.sendCommand(.tagged(.init(tag: "A2", command: command))).rejection
+                is InvalidCommandForState
+        )
         #expect(stateMachine.state == .expectingNormalResponse)
 
-        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == [])
+        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == Effects(forward: .response))
         #expect(stateMachine.state == .expectingNormalResponse)
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: command))) }
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: command))).hasError)
     }
 
     @Test(
@@ -1045,15 +1057,15 @@ extension ClientStateMachineTests {
             .continuationResponse("r1"),
         ]
     )
-    func nonDoneDuringIdleThrows(part: CommandStreamPart) throws {
+    func nonDoneDuringIdleThrows(part: CommandStreamPart) {
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
-        _ = try stateMachine.receiveContinuationRequest(Self.idleStarted)
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(part) }
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+        _ = stateMachine.receiveContinuationRequest(Self.idleStarted)
+        #expect(stateMachine.sendCommand(part).rejection is InvalidCommandForState)
 
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.idleDone) }
-        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == [])
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) }
+        #expect(!stateMachine.sendCommand(.idleDone).hasError)
+        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == Effects(forward: .response))
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).hasError)
     }
 
     @Test(
@@ -1064,31 +1076,31 @@ extension ClientStateMachineTests {
             .idleDone,
         ]
     )
-    func nonChallengeResponseWhileAuthenticatingThrows(part: CommandStreamPart) throws {
+    func nonChallengeResponseWhileAuthenticatingThrows(part: CommandStreamPart) {
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(
+        _ = stateMachine.sendCommand(
             .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
         )
-        _ = try stateMachine.receiveContinuationRequest(.data("c1"))
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(part) }
+        _ = stateMachine.receiveContinuationRequest(.data("c1"))
+        #expect(stateMachine.sendCommand(part).rejection is InvalidCommandForState)
 
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
-        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == [])
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) }
+        #expect(!stateMachine.sendCommand(.continuationResponse("r1")).hasError)
+        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == Effects(forward: .response))
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).hasError)
     }
 
     @Test("a challenge response before the server's challenge throws")
-    func challengeResponseBeforeChallengeThrows() throws {
+    func challengeResponseBeforeChallengeThrows() {
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(
+        _ = stateMachine.sendCommand(
             .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
         )
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
+        #expect(stateMachine.sendCommand(.continuationResponse("r1")).rejection is InvalidCommandForState)
 
-        _ = try stateMachine.receiveContinuationRequest(.data("c1"))
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
+        _ = stateMachine.receiveContinuationRequest(.data("c1"))
+        #expect(!stateMachine.sendCommand(.continuationResponse("r1")).hasError)
         // Answered once; a second response before the next challenge is out of context too.
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.continuationResponse("r2")) }
+        #expect(stateMachine.sendCommand(.continuationResponse("r2")).rejection is InvalidCommandForState)
     }
 
     @Test(
@@ -1105,17 +1117,17 @@ extension ClientStateMachineTests {
             .append(.finish),  // nothing appended yet
         ]
     )
-    func invalidPartWhileAppendingThrows(part: CommandStreamPart) throws {
+    func invalidPartWhileAppendingThrows(part: CommandStreamPart) {
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(part) }
+        _ = stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+        #expect(stateMachine.sendCommand(part).rejection is InvalidCommandForState)
 
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.beginCatenate(options: .init()))) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.catenateURL("url1"))) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.endCatenate)) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.finish)) }
-        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == [])
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) }
+        #expect(!stateMachine.sendCommand(.append(.beginCatenate(options: .init()))).hasError)
+        #expect(!stateMachine.sendCommand(.append(.catenateURL("url1"))).hasError)
+        #expect(!stateMachine.sendCommand(.append(.endCatenate)).hasError)
+        #expect(!stateMachine.sendCommand(.append(.finish)).hasError)
+        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == Effects(forward: .response))
+        #expect(!stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).hasError)
     }
 
     @Test(
@@ -1127,135 +1139,148 @@ extension ClientStateMachineTests {
             .finish,
         ]
     )
-    func invalidPartWhileStreamingMessageThrows(part: AppendCommand) throws {
+    func invalidPartWhileStreamingMessageThrows(part: AppendCommand) {
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
-        _ = try stateMachine.sendCommand(
+        _ = stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+        _ = stateMachine.sendCommand(
             .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 4))))
         )
-        _ = try stateMachine.receiveContinuationRequest(.data("ready"))
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.append(part)) }
+        _ = stateMachine.receiveContinuationRequest(.data("ready"))
+        #expect(stateMachine.sendCommand(.append(part)).rejection is InvalidCommandForState)
 
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.messageBytes("0123"))) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.endMessage)) }
-        #expect(throws: Never.self) { try stateMachine.sendCommand(.append(.finish)) }
+        #expect(!stateMachine.sendCommand(.append(.messageBytes("0123"))).hasError)
+        #expect(!stateMachine.sendCommand(.append(.endMessage)).hasError)
+        #expect(!stateMachine.sendCommand(.append(.finish)).hasError)
     }
 
     @Test("an APPEND part after FINISH throws")
-    func appendPartAfterFinishThrows() throws {
+    func appendPartAfterFinishThrows() {
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
-        _ = try stateMachine.sendCommand(.append(.beginCatenate(options: .init())))
-        _ = try stateMachine.sendCommand(.append(.catenateURL("url1")))
-        _ = try stateMachine.sendCommand(.append(.endCatenate))
-        _ = try stateMachine.sendCommand(.append(.finish))
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.append(.finish)) }
+        _ = stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+        _ = stateMachine.sendCommand(.append(.beginCatenate(options: .init())))
+        _ = stateMachine.sendCommand(.append(.catenateURL("url1")))
+        _ = stateMachine.sendCommand(.append(.endCatenate))
+        _ = stateMachine.sendCommand(.append(.finish))
+        #expect(stateMachine.sendCommand(.append(.finish)).rejection is InvalidCommandForState)
 
-        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == [])
+        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: Self.ok))) == Effects(forward: .response))
     }
 
     @Test("a rejected tag isn't running: a response for it is unexpected")
-    func responseForRejectedTagIsUnexpected() throws {
+    func responseForRejectedTagIsUnexpected() {
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop)))
-        #expect(throws: InvalidCommandForState.self) {
-            try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart)))
-        }
-        #expect(throws: UnexpectedResponse.self) {
-            try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok)))
-        }
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .noop)))
+        #expect(
+            stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart))).rejection
+                is InvalidCommandForState
+        )
+        #expect(
+            stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok))).fault?.error
+                is UnexpectedResponse
+        )
     }
 
     @Test("a part rejected after a rejected IDLE keeps the tolerance for a late DONE")
-    func rejectedPartAfterRejectedIdleKeepsDoneTolerance() throws {
+    func rejectedPartAfterRejectedIdleKeepsDoneTolerance() {
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
-        _ = try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "no")))))
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+        _ = stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .no(.init(text: "no")))))
+        #expect(stateMachine.sendCommand(.continuationResponse("r1")).rejection is InvalidCommandForState)
         #expect(stateMachine.state == .idleRejected)
 
-        #expect(try stateMachine.sendCommand(.idleDone) == .succeed(nil))
+        #expect(stateMachine.sendCommand(.idleDone) == Effects(completions: [.succeed(nil)]))
         #expect(stateMachine.state == .expectingNormalResponse)
     }
 
     @Test("a part queued behind IDLE and rejected when the confirmation releases it fails the connection")
-    func queuedPartRejectedOnContinuationFailsConnection() throws {
+    func queuedPartRejectedOnContinuationFailsConnection() {
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+        _ = stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
         // Held: IDLE awaits its `+`.
-        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) == nil)
-        #expect(try stateMachine.flush() == [])
+        #expect(stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))).isEmpty)
+        #expect(stateMachine.flush().isEmpty)
 
-        #expect(throws: InvalidCommandForState.self) { try stateMachine.receiveContinuationRequest(Self.idleStarted) }
+        #expect(stateMachine.receiveContinuationRequest(Self.idleStarted).fault?.error is InvalidCommandForState)
         #expect(stateMachine.state == .error)
     }
 
     /// `.expectingLiteralContinuationRequest` for `A1 LOGIN {2}`, but with `A1` not running.
-    private static func literalWithoutRunningCommand() throws -> ClientStateMachine.State {
+    private static func literalWithoutRunningCommand() -> TestStateMachine.State {
         var other = makeStateMachine()
-        _ = try other.sendCommand(.tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))))
+        _ = other.sendCommand(.tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))))
         return other.state
     }
 
     // Unreachable through the handler: the literal's own running tag keeps IDLE and AUTHENTICATE from
     // pipelining behind it. Injects a literal whose command isn't running, so the `+` releases them.
     @Test("a literal's `+` that releases IDLE keeps the IDLE's state")
-    func continuationReleasingIdle() throws {
+    func continuationReleasingIdle() {
         var stateMachine = makeStateMachine()
-        stateMachine.state = try Self.literalWithoutRunningCommand()
-        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart))) == nil)
-        #expect(try stateMachine.flush() == [])
+        stateMachine.state = Self.literalWithoutRunningCommand()
+        #expect(stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart))).isEmpty)
+        #expect(stateMachine.flush().isEmpty)
 
-        _ = try stateMachine.receiveContinuationRequest(.data("ok"))
+        _ = stateMachine.receiveContinuationRequest(.data("ok"))
         guard case .idle = stateMachine.state else {
             Issue.record("Should be idling, not \(stateMachine.state)")
             return
         }
-        guard case .fireIdleStarted = try stateMachine.receiveContinuationRequest(Self.idleStarted) else {
-            Issue.record("IDLE confirmation should be forwarded")
-            return
-        }
-        #expect(try stateMachine.sendCommand(.idleDone)?.chunk != nil)
-        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok))) == [])
+        #expect(stateMachine.receiveContinuationRequest(Self.idleStarted) == Effects(forward: .idleStarted))
+        #expect(stateMachine.sendCommand(.idleDone).writes.count == 1)
+        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok))) == Effects(forward: .response))
         #expect(stateMachine.state == .expectingNormalResponse)
     }
 
     @Test("a literal's `+` that releases AUTHENTICATE keeps the AUTHENTICATE's state")
-    func continuationReleasingAuthenticate() throws {
+    func continuationReleasingAuthenticate() {
         var stateMachine = makeStateMachine()
-        stateMachine.state = try Self.literalWithoutRunningCommand()
+        stateMachine.state = Self.literalWithoutRunningCommand()
         let authenticate = Command.authenticate(mechanism: .gssAPI, initialResponse: nil)
-        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: authenticate))) == nil)
-        #expect(try stateMachine.flush() == [])
+        #expect(stateMachine.sendCommand(.tagged(.init(tag: "A2", command: authenticate))).isEmpty)
+        #expect(stateMachine.flush().isEmpty)
 
-        _ = try stateMachine.receiveContinuationRequest(.data("ok"))
+        _ = stateMachine.receiveContinuationRequest(.data("ok"))
         guard case .authenticating = stateMachine.state else {
             Issue.record("Should be authenticating, not \(stateMachine.state)")
             return
         }
-        #expect(try stateMachine.receiveContinuationRequest(.data("c1")) == .fireAuthenticationChallenge)
-        #expect(try stateMachine.sendCommand(.continuationResponse("r1"))?.chunk != nil)
-        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok))) == [])
+        #expect(stateMachine.receiveContinuationRequest(.data("c1")) == Effects(forward: .authenticationChallenge))
+        #expect(stateMachine.sendCommand(.continuationResponse("r1")).writes.count == 1)
+        #expect(stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok))) == Effects(forward: .response))
         #expect(stateMachine.state == .expectingNormalResponse)
     }
 
     /// The parser never produces `Response.fatal`, so this drives the state machine directly.
     @Test("a fatal response while a literal awaits `+` hands back the literal's promise")
-    func fatalWhileLiteralPendingHandsBackPromise() throws {
-        let eventLoop = EmbeddedEventLoop()
-        let promise = eventLoop.makePromise(of: Void.self)
-        defer { promise.fail(ChannelError.ioOnClosedChannel) }
+    func fatalWhileLiteralPendingHandsBackPromise() {
+        let promise = 1
         var stateMachine = makeStateMachine()
-        _ = try stateMachine.sendCommand(
+        _ = stateMachine.sendCommand(
             .tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))),
             promise: promise
         )
 
-        #expect(throws: Never.self) { try stateMachine.receiveResponse(.fatal(.init(text: "Autologout"))) }
+        let fatal = stateMachine.receiveResponse(.fatal(.init(text: "Autologout")))
+        #expect(!fatal.hasError)
         #expect(stateMachine.state == .error)
         withKnownIssue("#858 stage 4: `.fatal` overwrites the literal's context") {
-            let handedBack = [stateMachine.takeFaultedPromise()].compactMap { $0 } + stateMachine.channelInactive()
-            #expect(handedBack.contains { $0.futureResult === promise.futureResult })
+            let handedBack = fatal.completions + stateMachine.channelInactive().completions
+            #expect(handedBack.contains { $0.promise == promise })
         }
+    }
+}
+
+// MARK: - Test helpers
+
+extension ClientStateMachineTests {
+    @Test("errors compare by == when Equatable, not by their redacted description")
+    func sameErrorUsesEquality() {
+        let done = InvalidCommandForState(.idleDone)
+        #expect(sameError(done, InvalidCommandForState(.idleDone)))
+        #expect(!sameError(done, InvalidCommandForState(.continuationResponse("a"))))
+        #expect(!sameError(InvalidCommandForState(.continuationResponse("a")), InvalidCommandForState(.continuationResponse("b"))))
+        #expect(sameError(InvalidClientState(), InvalidClientState()))
+        #expect(!sameError(InvalidClientState(), UnexpectedAppendCommand()))
+        #expect(!sameError(done, nil))
     }
 }

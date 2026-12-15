@@ -21,7 +21,7 @@ import Testing
 @Suite struct IdleStateMachineTests {
     @Test("normal workflow untagged")
     func normalWorkflowUntagged() throws {
-        var machine = ClientStateMachine.Idle(tag: "A1")
+        var machine = ClientSubstates.Idle(tag: "A1")
 
         // server confirms idle
         #expect(throws: Never.self) { try machine.receiveContinuationRequest(.responseText(.init(text: "OK"))) }
@@ -37,7 +37,7 @@ import Testing
 
     @Test("normal workflow fetch")
     func normalWorkflowFetch() throws {
-        var machine = ClientStateMachine.Idle(tag: "A1")
+        var machine = ClientSubstates.Idle(tag: "A1")
 
         // server confirms idle
         #expect(throws: Never.self) { try machine.receiveContinuationRequest(.responseText(.init(text: "OK"))) }
@@ -55,7 +55,7 @@ import Testing
 
     @Test("multiple idle confirmations throws error")
     func multipleIdleConfirmationsThrowsError() throws {
-        var machine = ClientStateMachine.Idle(tag: "A1")
+        var machine = ClientSubstates.Idle(tag: "A1")
         #expect(throws: Never.self) { try machine.receiveContinuationRequest(.responseText(.init(text: "OK"))) }
 
         // server cannot confirm idle twice
@@ -66,7 +66,7 @@ import Testing
 
     @Test("send response after finished throws")
     func sendResponseAfterFinishedThrows() throws {
-        var machine = ClientStateMachine.Idle(tag: "A1")
+        var machine = ClientSubstates.Idle(tag: "A1")
         #expect(throws: Never.self) { try machine.receiveContinuationRequest(.responseText(.init(text: "OK"))) }
         try machine.sendCommand(.idleDone)
 
@@ -130,7 +130,7 @@ import Testing
 
     @Test("response handling", arguments: rules)
     func responseHandling(_ rule: Rule) throws {
-        var machine = ClientStateMachine.Idle(tag: "A1")
+        var machine = ClientSubstates.Idle(tag: "A1")
         #expect(machine.isWaitingForContinuationRequest)
         Self.expect(machine, receiving: rule.response, rule.beforeConfirmation)
 
@@ -141,7 +141,7 @@ import Testing
 
     struct Rule: Sendable, CustomTestStringConvertible {
         enum Outcome: Sendable {
-            case returns(ClientStateMachine.Idle.ReceiveResponseResult)
+            case returns(ClientSubstates.Idle.ReceiveResponseResult)
             case `throws`(UnexpectedResponse.Kind)
         }
 
@@ -159,7 +159,7 @@ import Testing
     }
 
     private static func expect(
-        _ machine: ClientStateMachine.Idle,
+        _ machine: ClientSubstates.Idle,
         receiving response: Response,
         _ outcome: Rule.Outcome,
         sourceLocation: SourceLocation = #_sourceLocation

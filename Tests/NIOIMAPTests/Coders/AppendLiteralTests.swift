@@ -342,40 +342,29 @@ struct AppendLiteralTests {
     /// The parser never produces `Response.fatal`, so this drives `ClientStateMachine` directly.
     @Test("fatal response while waiting for an APPEND literal's + fails the part's write")
     func fatalWhileWaitingForLiteral() {
-        let eventLoop = EmbeddedEventLoop()
-        var stateMachine = ClientStateMachine(encodingOptions: .fixed(.rfc3501))
+        var stateMachine = TestStateMachine(encodingOptions: .fixed(.rfc3501))
 
-        let start = eventLoop.makePromise(of: Void.self)
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .init("å"))), promise: start)
-        }
+        let start = 1
+        #expect(!stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .init("å"))), promise: start).hasError)
         guard case .appendingLiteral = stateMachine.state else {
             Issue.record("Should wait for +, not \(stateMachine.state)")
-            start.succeed()
             return
         }
 
-        // The error carries the part's promise; IMAPClientHandler fails it.
-        do {
-            _ = try stateMachine.receiveResponse(.fatal(.init(text: "Autologout")))
-            Issue.record("A fatal response must throw")
-            start.succeed()
-        } catch let error as UnexpectedResponse {
-            #expect(error.kind == .appendNotWaitingForTaggedResponse)
-            #expect(error.activePromise?.futureResult === start.futureResult)
-            start.fail(error)
-        } catch {
-            Issue.record("Unexpected error \(error)")
-            start.fail(error)
-        }
+        // The fault fails the part's promise.
+        let fault = UnexpectedResponse(kind: .appendNotWaitingForTaggedResponse)
+        #expect(
+            stateMachine.receiveResponse(.fatal(.init(text: "Autologout")))
+                == .init(completions: [.fail(start, fault)], fault: .init(error: fault, orphanedPromise: start))
+        )
         #expect(stateMachine.state == .error)
 
         // Nothing more is sent, and the promise isn't handed out a second time.
-        #expect(throws: InvalidClientState.self) {
-            try stateMachine.sendCommand(
+        #expect(
+            stateMachine.sendCommand(
                 .append(.beginMessage(message: .init(options: .none, data: .init(byteCount: 5))))
-            )
-        }
+            ).rejection is InvalidClientState
+        )
         #expect(stateMachine.channelInactive().isEmpty)
     }
 
@@ -383,33 +372,22 @@ struct AppendLiteralTests {
     /// rather than sending the rest of the part after the APPEND completed.
     @Test("APPEND completing while a part waits for + fails the part's write")
     func completionWhileWaitingForLiteral() {
-        let eventLoop = EmbeddedEventLoop()
-        var stateMachine = ClientStateMachine(encodingOptions: .fixed(.rfc3501))
+        var stateMachine = TestStateMachine(encodingOptions: .fixed(.rfc3501))
 
-        let start = eventLoop.makePromise(of: Void.self)
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .init("å"))), promise: start)
-        }
+        let start = 1
+        #expect(!stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .init("å"))), promise: start).hasError)
         guard case .appendingLiteral(var append, let context) = stateMachine.state else {
             Issue.record("Should wait for +, not \(stateMachine.state)")
-            start.succeed()
             return
         }
         append.state = .waitingForTaggedResponse
         stateMachine.state = .appendingLiteral(append, context)
 
-        do {
-            _ = try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "")))))
-            Issue.record("Completing the APPEND mid-part must throw")
-            start.succeed()
-        } catch let error as UnexpectedResponse {
-            #expect(error.kind == .appendWithPendingContinuation)
-            #expect(error.activePromise?.futureResult === start.futureResult)
-            start.fail(error)
-        } catch {
-            Issue.record("Unexpected error \(error)")
-            start.fail(error)
-        }
+        let fault = UnexpectedResponse(kind: .appendWithPendingContinuation)
+        #expect(
+            stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "")))))
+                == .init(completions: [.fail(start, fault)], fault: .init(error: fault, orphanedPromise: start))
+        )
         #expect(stateMachine.state == .error)
         #expect(stateMachine.channelInactive().isEmpty)
     }

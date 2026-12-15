@@ -19,7 +19,7 @@ import Testing
 @Suite struct AuthenticationStateMachineTests {
     @Test("normal workflow")
     func normalWorkflow() throws {
-        var stateMachine = ClientStateMachine.Authentication()
+        var stateMachine = ClientSubstates.Authentication()
 
         // send and respond to a couple of challenges
         #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("challenge1")) }
@@ -39,7 +39,7 @@ import Testing
 
     @Test("receiving untagged during authentication")
     func receivingUntaggedDuringAuthentication() throws {
-        var stateMachine = ClientStateMachine.Authentication()
+        var stateMachine = ClientSubstates.Authentication()
 
         // send and respond to a couple of challenges
         #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("challenge1")) }
@@ -56,7 +56,7 @@ import Testing
 
     @Test("duplicate challenge throws")
     func duplicateChallengeThrows() throws {
-        var stateMachine = ClientStateMachine.Authentication()
+        var stateMachine = ClientSubstates.Authentication()
         #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("c1")) }
 
         #expect(throws: UnexpectedResponse.self) {

@@ -18,7 +18,7 @@ public struct InvalidIdleState: Error, Hashable {
     public init() {}
 }
 
-extension ClientStateMachine {
+extension ClientSubstates {
     /// The `IDLE` command (RFC 2177), from `IDLE` until `DONE` or the server's rejection.
     ///
     /// ```

@@ -39,7 +39,10 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
     /// Received bytes, parsed where they landed rather than coalesced into one buffer first.
     private let decoder: IMAPInputProcessor<ResponseDecoder>
 
-    private var state: ClientStateMachine
+    private typealias StateMachine = ClientStateMachine<EventLoopPromise<Void>>
+    private typealias Chunk = OutgoingChunk<EventLoopPromise<Void>>
+
+    private var state: StateMachine
 
     public init(
         encodingOptions: EncodingOptions = .automatic,
@@ -56,20 +59,28 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
     }
 
     public func channelInactive(context: ChannelHandlerContext) {
-        let pendingWritePromises = self.state.channelInactive()
-        pendingWritePromises.forEach { $0.fail(ChannelError.ioOnClosedChannel) }
+        self.perform(self.state.channelInactive(), context: context)
         context.fireChannelInactive()
     }
+
+    /// Thrown from the decoder's receiver to stop decoding after `perform` fired a fault.
+    private struct FaultPerformed: Error {}
 
     public func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let data = self.unwrapInboundIn(data)
         do {
-            try self.decoder.process(buffer: data) { response in
-                try self.handleResponseOrContinuationRequest(response, context: context)
+            try self.decoder.process(buffer: data) { input in
+                let effects = self.receive(input)
+                guard effects.fault == nil else {
+                    self.perform(Self.attachingFaultedPromise(effects), of: input, context: context)
+                    throw FaultPerformed()
+                }
+                self.perform(effects, of: input, context: context)
             }
+        } catch is FaultPerformed {
+            return
         } catch {
-            // A fault while a literal awaited `+` orphans its write.
-            self.state.takeFaultedPromise()?.fail(error)
+            // A parser error.
             context.fireErrorCaught(error)
         }
     }
@@ -78,84 +89,125 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
         context.fireChannelActive()
     }
 
-    private func handleResponseOrContinuationRequest(
-        _ response: ResponseOrContinuationRequest,
-        context: ChannelHandlerContext
-    ) throws {
-        switch response {
-        case .continuationRequest(let continuationRequest):
-            let action = try self.state.receiveContinuationRequest(continuationRequest)
-            self.handleContinuationRequestAction(action, request: continuationRequest, context: context)
+    private func receive(_ input: ResponseOrContinuationRequest) -> StateMachine.Effects {
+        switch input {
         case .response(let response):
-            let actions = try self.state.receiveResponse(response)
-            // Write what the response released before succeeding promises and forwarding the
-            // response, so that anything written in reaction to those goes out after it.
-            self.writeChunks(actions.compactMap(\.chunk), context: context)
-            for case .succeed(let promise) in actions {
-                promise?.succeed()
-            }
-            context.fireChannelRead(self.wrapInboundOut(response))
-            self.state.encodingOptions.updateAutomaticOptions(response: response)
-        }
-    }
-
-    private func handleContinuationRequestAction(
-        _ action: ClientStateMachine.ContinuationRequestAction,
-        request: ContinuationRequest,
-        context: ChannelHandlerContext
-    ) {
-        switch action {
-        case .sendChunks(let chunks):
-            self.writeChunks(chunks, context: context)
-            context.fireUserInboundEventTriggered(request)
-        case .fireIdleStarted(let chunks):
-            // Before forwarding `.idleStarted`, so that anything written in reaction to it goes
-            // out after a DONE that was held back for the confirmation.
-            self.writeChunks(chunks, context: context)
-            context.fireChannelRead(self.wrapInboundOut(.idleStarted))
-            context.fireUserInboundEventTriggered(request)
-        case .fireAuthenticationChallenge:
-            switch request {
-            case .responseText:
-                // No valid base64, so forward on an empty challenge
-                context.fireChannelRead(self.wrapInboundOut(.authenticationChallenge([])))
-            case .data(let bytes):
-                context.fireChannelRead(self.wrapInboundOut(.authenticationChallenge(bytes)))
-            }
+            self.state.receiveResponse(response)
+        case .continuationRequest(let request):
+            self.state.receiveContinuationRequest(request)
         }
     }
 
     public func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
         switch self.unwrapOutboundIn(data) {
         case .part(let command):
-            do {
-                switch try self.state.sendCommand(command, promise: promise) {
-                case .write(let chunk):
-                    self.writeChunk(chunk, context: context)
-                case .succeed(let promise):
-                    promise?.succeed()
-                case nil:
-                    break
-                }
-            } catch {
-                context.fireErrorCaught(error)
-                promise?.fail(error)
-            }
+            self.perform(self.state.sendCommand(command, promise: promise), context: context)
         case .setEncodingOptions(let options):
             state.encodingOptions.userOptions = options
             promise?.succeed()
         }
     }
 
-    private func writeChunks(_ chunks: [OutgoingChunk], context: ChannelHandlerContext) {
-        guard chunks.count > 0 else { return }
-        chunks.forEach { chunk in
-            self.writeChunk(chunk, context: context)
-        }
-        context.flush()  // we wouldn't reach this point if we hadn't already flushed
+    public func flush(context: ChannelHandlerContext) {
+        self.perform(self.state.flush(), context: context)
+        context.flush()
     }
 
-    private func writeChunk(_ chunk: OutgoingChunk, context: ChannelHandlerContext) {
+    // MARK: - Effects
+
+    /// Performs the effects of a write, flush, or `channelInactive`, in the order `ClientStateMachine`
+    /// documents. These have no input to forward.
+    private func perform(_ effects: StateMachine.Effects, context: ChannelHandlerContext) {
+        assert(effects.forward == .none, "Only reads forward")
+        self.writeChunks(effects.writes, context: context)
+        self.complete(effects.completions, context: context)
+        self.fire(effects.fault, context: context)
+    }
+
+    /// Performs the effects of reading `input`, in the order `ClientStateMachine` documents. What the
+    /// read released was flushed by the user already, so it's flushed here.
+    private func perform(
+        _ effects: StateMachine.Effects,
+        of input: ResponseOrContinuationRequest,
+        context: ChannelHandlerContext
+    ) {
+        self.writeChunks(effects.writes, context: context)
+        if !effects.writes.isEmpty {
+            context.flush()
+        }
+        self.complete(effects.completions, context: context)
+        self.forward(effects.forward, of: input, context: context)
+        self.fire(effects.fault, context: context)
+    }
+
+    private func writeChunks(_ chunks: [Chunk], context: ChannelHandlerContext) {
+        for index in chunks.indices {
+            self.writeChunk(chunks[index], context: context)
+        }
+    }
+
+    private func complete(_ completions: [StateMachine.Completion], context: ChannelHandlerContext) {
+        for index in completions.indices {
+            switch completions[index] {
+            case .succeed(let promise):
+                promise?.succeed()
+            case .reject(let promise, let error):
+                context.fireErrorCaught(error)
+                promise?.fail(error)
+            case .fail(let promise, let error):
+                promise?.fail(error)
+            }
+        }
+    }
+
+    private func fire(_ fault: StateMachine.Fault?, context: ChannelHandlerContext) {
+        guard let fault else { return }
+        context.fireErrorCaught(fault.error)
+    }
+
+    private func forward(
+        _ forward: StateMachine.Forward,
+        of input: ResponseOrContinuationRequest,
+        context: ChannelHandlerContext
+    ) {
+        switch forward {
+        case .none:
+            return
+        case .response:
+            guard case .response(let response) = input else { preconditionFailure("No response to forward") }
+            context.fireChannelRead(self.wrapInboundOut(response))
+            self.state.encodingOptions.updateAutomaticOptions(response: response)
+        case .continuationRequest:
+            guard case .continuationRequest(let request) = input else { preconditionFailure("No request to forward") }
+            context.fireUserInboundEventTriggered(request)
+        case .idleStarted:
+            guard case .continuationRequest(let request) = input else { preconditionFailure("No request to forward") }
+            context.fireChannelRead(self.wrapInboundOut(.idleStarted))
+            context.fireUserInboundEventTriggered(request)
+        case .authenticationChallenge:
+            guard case .continuationRequest(let request) = input else { preconditionFailure("No request to forward") }
+            context.fireChannelRead(self.wrapInboundOut(.authenticationChallenge(request.challenge)))
+        }
+    }
+
+    /// Attaches the promise a fault failed to its ``UnexpectedResponse``, as before faults became
+    /// effects: on the fault and on that promise's failure. Goes with the field's use in #858 stage 4.
+    private static func attachingFaultedPromise(_ effects: StateMachine.Effects) -> StateMachine.Effects {
+        guard var fault = effects.fault?.error as? UnexpectedResponse, let promise = effects.fault?.orphanedPromise
+        else {
+            return effects
+        }
+        fault.activePromise = promise
+        var effects = effects
+        effects.fault?.error = fault
+        for index in effects.completions.indices {
+            guard case .fail(promise?, _) = effects.completions[index] else { continue }
+            effects.completions[index] = .fail(promise, fault)
+        }
+        return effects
+    }
+
+    private func writeChunk(_ chunk: Chunk, context: ChannelHandlerContext) {
         // A chunk usually becomes one write. It becomes several when it carries a payload the encoder
         // kept by reference — an `APPEND` message — because writing that payload on its own is what
         // keeps it from being copied, and NIO gathers the writes into one `writev` anyway. See
@@ -187,7 +239,7 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
     /// Writes one of a chunk's buffers, resolving the chunk's promise on the last of them.
     private func write(
         _ bytes: ByteBuffer,
-        of chunk: OutgoingChunk,
+        of chunk: Chunk,
         position: BufferPosition,
         context: ChannelHandlerContext
     ) {
@@ -204,17 +256,6 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
             context.write(outbound).cascadeFailure(to: promise)
         }
     }
-
-    public func flush(context: ChannelHandlerContext) {
-        do {
-            for chunk in try self.state.flush() {
-                self.writeChunk(chunk, context: context)
-            }
-        } catch {
-            context.fireErrorCaught(error)
-        }
-        context.flush()
-    }
 }
 
 extension IMAPClientHandler {
@@ -228,3 +269,15 @@ extension IMAPClientHandler {
 // single `EventLoop`, so it is deliberately non-`Sendable`.
 @available(*, unavailable)
 extension IMAPClientHandler: Sendable {}
+
+extension ContinuationRequest {
+    /// An `AUTHENTICATE` challenge: the request's bytes, or empty for text, which isn't valid base64.
+    fileprivate var challenge: [UInt8] {
+        switch self {
+        case .responseText:
+            []
+        case .data(let bytes):
+            bytes
+        }
+    }
+}

@@ -109,53 +109,101 @@ extension InvalidCommandForState: CustomStringConvertible, CustomDebugStringConv
     }
 }
 
-struct OutgoingChunk: Equatable {
+/// A command's bytes, ready to write, and the promise of the write they belong to.
+///
+/// `P` is the promise token: `EventLoopPromise<Void>` in ``IMAPClientHandler``, `Int` in tests.
+struct OutgoingChunk<P> {
     var bytes: IMAPBufferList
-    var promise: EventLoopPromise<Void>?
+    var promise: P?
     var shouldSucceedPromise: Bool
-
-    static func == (lhs: OutgoingChunk, rhs: OutgoingChunk) -> Bool {
-        lhs.shouldSucceedPromise == rhs.shouldSucceedPromise && lhs.bytes == rhs.bytes
-            && lhs.promise?.futureResult === rhs.promise?.futureResult
-    }
 }
 
-/// What the handler does for a command part the state machine released.
-enum OutboundAction: Equatable {
-    /// Write the chunk.
-    case write(OutgoingChunk)
-    /// Succeed the promise without writing anything: the part has nothing left to do on the wire,
-    /// e.g. `DONE` for an `IDLE` the server rejected.
-    case succeed(EventLoopPromise<Void>?)
+extension OutgoingChunk: Equatable where P: Equatable {}
 
-    static func == (lhs: OutboundAction, rhs: OutboundAction) -> Bool {
-        switch (lhs, rhs) {
-        case (.write(let lhs), .write(let rhs)):
-            lhs == rhs
-        case (.succeed(let lhs), .succeed(let rhs)):
-            lhs?.futureResult === rhs?.futureResult
-        case (.write, _), (.succeed, _):
-            false
-        }
-    }
+/// Namespace for the per-command state machines nested in ``ClientStateMachine``'s state. Outside it
+/// because they don't depend on its promise token.
+enum ClientSubstates {}
 
-    /// The chunk to write, or `nil` if this is not a write.
-    var chunk: OutgoingChunk? {
-        guard case .write(let chunk) = self else { return nil }
-        return chunk
-    }
-}
-
+/// The client's protocol logic: which command parts may go out when, and what the server's input
+/// means for them. A value without I/O: each entry point returns the ``Effects`` that
+/// ``IMAPClientHandler`` performs.
+///
+/// ```
+///                     write / flush / read / inactive
+///   IMAPClientHandler ───────────────────────────────▶ ClientStateMachine<P>
+///   (shell: NIO calls)                                 (core: pure value)
+///                     ◀─────────────────────────────── Effects<P>
+///
+///   perform(effects), in order:
+///     1. writes       chunks to the wire
+///     2. flush        read paths only, if anything was written
+///     3. completions  succeed / reject (fire + fail) / fail promises
+///     4. forward      the response or continuation request just read
+///     5. fault        fired once; decoding stops
+/// ```
+///
+/// Entry points commit all state before returning: callbacks the handler runs while performing may
+/// re-enter them. Writes come first so that anything written from a callback goes out after them.
+///
+/// `P` is the promise token, opaque to the state machine: `EventLoopPromise<Void>` in the handler,
+/// `Int` in tests.
 // TODO: See note below.
 // This state machine could potentially be improved by
 // splitting into 2. One that manages command logic
 // (can this command be sent), and one that handles
 // continuation logic once a command has been given the
 // ok.
-struct ClientStateMachine {
-    struct ActiveEncodeContext: Equatable {
+struct ClientStateMachine<P> {
+    typealias Idle = ClientSubstates.Idle
+    typealias Authentication = ClientSubstates.Authentication
+    typealias Append = ClientSubstates.Append
+
+    /// What the handler does for one entry point, in field order.
+    struct Effects {
+        /// Written in order.
+        var writes: [OutgoingChunk<P>] = []
+        /// Promises completed without a write, after the writes.
+        var completions: [Completion] = []
+        /// What to forward of the input just fed in; the handler holds the payload.
+        var forward: Forward = .none
+        /// A connection fault, fired once after everything else.
+        var fault: Fault? = nil
+    }
+
+    /// A connection fault: the server violated the protocol.
+    struct Fault {
+        var error: any Error
+        /// The promise of the literal pending when `error` occurred, also failed in `completions`. Lets
+        /// the handler attach it to an ``UnexpectedResponse``.
+        var orphanedPromise: P? = nil
+    }
+
+    /// Completes a promise without writing.
+    enum Completion {
+        /// The part has nothing left to do on the wire, e.g. `DONE` for an `IDLE` the server rejected.
+        case succeed(P?)
+        /// The part is a client fault: fire the error, then fail the promise.
+        case reject(P?, any Error)
+        /// The part is torn down with the connection: fail the promise only.
+        case fail(P?, any Error)
+    }
+
+    /// How the handler forwards the input it just fed in.
+    enum Forward {
+        case none
+        /// The response, as read.
+        case response
+        /// The continuation request, as a user inbound event.
+        case continuationRequest
+        /// `.idleStarted`, then the continuation request as a user inbound event.
+        case idleStarted
+        /// `.authenticationChallenge` with the request's bytes, empty for text.
+        case authenticationChallenge
+    }
+
+    struct ActiveEncodeContext {
         private var buffer: CommandEncodeBuffer
-        private(set) var promise: EventLoopPromise<Void>?
+        private(set) var promise: P?
 
         /// The command's tag, `nil` for an untagged part such as `DONE`. A tagged response for it while
         /// a literal awaits `+` means the server rejected the literal.
@@ -165,14 +213,14 @@ struct ClientStateMachine {
         /// one was the command's last; see ``isDrained``.
         private var upcoming: CommandEncodeBuffer.Chunk?
 
-        init(buffer: CommandEncodeBuffer, promise: EventLoopPromise<Void>?, tag: Command.Tag?) {
+        init(buffer: CommandEncodeBuffer, promise: P?, tag: Command.Tag?) {
             self.buffer = buffer
             self.promise = promise
             self.tag = tag
             self.upcoming = self.buffer.nextChunk()
         }
 
-        mutating func drop() -> EventLoopPromise<Void>? {
+        mutating func drop() -> P? {
             defer {
                 self.promise = nil
                 self.buffer = .init(capabilities: .init(), loggingMode: false)
@@ -190,7 +238,7 @@ struct ClientStateMachine {
         ///
         /// A command without bytes, e.g. APPEND's `.endMessage`, gives one empty chunk, so that its
         /// promise completes too.
-        mutating func nextChunk() -> (chunk: OutgoingChunk, nextStep: CommandEncodeBuffer.NextStep) {
+        mutating func nextChunk() -> (chunk: OutgoingChunk<P>, nextStep: CommandEncodeBuffer.NextStep) {
             let current = self.upcoming
             self.upcoming = self.buffer.nextChunk()
             let nextStep = current?.nextStep ?? .proceed
@@ -201,30 +249,14 @@ struct ClientStateMachine {
             )
             return (chunk, nextStep)
         }
-
-        static func == (
-            lhs: ClientStateMachine.ActiveEncodeContext,
-            rhs: ClientStateMachine.ActiveEncodeContext
-        ) -> Bool {
-            lhs.buffer == rhs.buffer && lhs.upcoming == rhs.upcoming && lhs.tag == rhs.tag
-                && lhs.promise?.futureResult == rhs.promise?.futureResult
-        }
     }
 
-    enum ContinuationRequestAction: Equatable {
-        case sendChunks([OutgoingChunk])
-        /// Write the chunks — a `DONE` held back for the confirmation, and what was queued
-        /// behind it — then forward `.idleStarted`.
-        case fireIdleStarted([OutgoingChunk])
-        case fireAuthenticationChallenge
-    }
-
-    enum State: Equatable {
+    enum State {
         /// We're expecting either a tagged or untagged response
         case expectingNormalResponse
 
         /// We're in some part of the idle flow
-        case idle(ClientStateMachine.Idle)
+        case idle(Idle)
 
         /// The server rejected IDLE instead of confirming it. Like `.expectingNormalResponse`,
         /// except that the `DONE` the client may still send for that IDLE is absorbed: it has
@@ -232,15 +264,15 @@ struct ClientStateMachine {
         case idleRejected
 
         /// We're in some part of the authentication flow
-        case authenticating(ClientStateMachine.Authentication)
+        case authenticating(Authentication)
 
         /// We're in some part of the appending flow
-        case appending(ClientStateMachine.Append)
+        case appending(Append)
 
         /// An append part holds a synchronizing literal before its end, e.g. the mailbox in
         /// `A1 APPEND {2}\r\nå`. Waiting for `+` before sending the rest of the part. Also a
         /// zero-length literal that ends the part, e.g. an empty mailbox as `{0}\r\n`.
-        case appendingLiteral(ClientStateMachine.Append, ActiveEncodeContext)
+        case appendingLiteral(Append, ActiveEncodeContext)
 
         /// We've sent a command that requires a continuation request
         /// for example `A1 LOGIN {1}\r\n\\ {1}\r\n\\`, and
@@ -257,11 +289,9 @@ struct ClientStateMachine {
 
     var state: State = .expectingNormalResponse
     private var activeCommandTags: Set<Command.Tag> = []
-    /// See ``takeFaultedPromise()``.
-    private var faultedPromise: EventLoopPromise<Void>?
     // We mark where we should write up to at the next opportunity
     // using the `flush` method called from the channel handler.
-    private var queuedCommands: MarkedCircularBuffer<(CommandStreamPart, EventLoopPromise<Void>?)> = .init(
+    private var queuedCommands: MarkedCircularBuffer<(CommandStreamPart, P?)> = .init(
         initialCapacity: 16
     )
 
@@ -272,17 +302,16 @@ struct ClientStateMachine {
     }
 
     /// Tells the state machine that a continuation request has been received from the network.
-    /// Returns the next batch of chunks to write.
-    mutating func receiveContinuationRequest(_ req: ContinuationRequest) throws -> ContinuationRequestAction {
+    mutating func receiveContinuationRequest(_ req: ContinuationRequest) -> Effects {
         let pendingLiteralPromise = self.state.pendingLiteralPromise
         do {
             return try self._receiveContinuationRequest(req)
         } catch {
-            throw self.fail(error, orphaning: pendingLiteralPromise)
+            return self.faulting(error, orphaning: pendingLiteralPromise)
         }
     }
 
-    private mutating func _receiveContinuationRequest(_ req: ContinuationRequest) throws -> ContinuationRequestAction {
+    private mutating func _receiveContinuationRequest(_ req: ContinuationRequest) throws -> Effects {
         switch self.state {
         case .appending:
             return try self.receiveContinuationRequest_appending(request: req)
@@ -299,38 +328,30 @@ struct ClientStateMachine {
         }
     }
 
-    /// Tells the state machine that some response has been received. Returns what to do for the
-    /// command parts the response released, e.g. those queued behind a `DONE` for an IDLE the
-    /// server rejected.
-    mutating func receiveResponse(_ response: Response) throws -> [OutboundAction] {
+    /// Tells the state machine that some response has been received. Its effects include the command
+    /// parts the response released, e.g. those queued behind a `DONE` for an IDLE the server rejected.
+    mutating func receiveResponse(_ response: Response) -> Effects {
         let pendingLiteralPromise = self.state.pendingLiteralPromise
         do {
-            return try self._receiveResponse(response)
+            var effects = try self._receiveResponse(response)
+            effects.forward = .response
+            return effects
         } catch {
-            throw self.fail(error, orphaning: pendingLiteralPromise)
+            return self.faulting(error, orphaning: pendingLiteralPromise)
         }
     }
 
-    /// Moves to `.error` for a fault in `receive*`, and keeps the promise of a literal that was pending
-    /// when the fault occurred for ``takeFaultedPromise()``: the transition that threw dropped it, so
-    /// nothing else completes it. Attaches it to an ``UnexpectedResponse`` too.
+    /// Moves to `.error` for a fault in `receive*`, and fails the promise of a literal that was pending
+    /// when the fault occurred: the transition that threw dropped it, so nothing else completes it.
     ///
-    /// Stopgap until faults complete promises as effects (#858).
-    private mutating func fail(_ error: any Error, orphaning promise: EventLoopPromise<Void>?) -> any Error {
+    /// Queued parts stay until ``channelInactive()``. Failing them here is #858 stage 4.
+    private mutating func faulting(_ error: any Error, orphaning promise: P?) -> Effects {
         self.state = .error
-        self.faultedPromise = promise
-        guard var unexpected = error as? UnexpectedResponse else { return error }
-        unexpected.activePromise = promise
-        return unexpected
+        guard let promise else { return Effects(fault: Fault(error: error)) }
+        return Effects(completions: [.fail(promise, error)], fault: Fault(error: error, orphanedPromise: promise))
     }
 
-    /// The promise orphaned by the last fault in `receive*`, for the caller to fail with the fault.
-    mutating func takeFaultedPromise() -> EventLoopPromise<Void>? {
-        defer { self.faultedPromise = nil }
-        return self.faultedPromise
-    }
-
-    mutating func _receiveResponse(_ response: Response) throws -> [OutboundAction] {
+    private mutating func _receiveResponse(_ response: Response) throws -> Effects {
         if let tag = response.tag {
             guard self.activeCommandTags.remove(tag) != nil else {
                 throw UnexpectedResponse(
@@ -360,8 +381,7 @@ struct ClientStateMachine {
         case .appendingLiteral(var appendStateMachine, let context):
             // The part isn't fully sent, so its tagged response rejects the literal (RFC 3501 §7.5) and
             // `appendStateMachine` throws. `.doneAppending` is unreachable; fail closed rather than send
-            // the rest of the part on the next `+`. `receiveResponse` stashes the part's promise for
-            // `takeFaultedPromise()`; the handler fails it.
+            // the rest of the part on the next `+`. `faulting(_:orphaning:)` fails the part's promise.
             switch try appendStateMachine.receiveResponse(response) {
             case .continueAppending:
                 break
@@ -385,8 +405,7 @@ struct ClientStateMachine {
                 break
             case .tagged(let tagged):
                 // Completing the command whose literal awaits `+` rejects the literal (RFC 3501 §7.5);
-                // `receiveResponse` stashes its promise for `takeFaultedPromise()`, and the handler fails
-                // it. Other commands may complete.
+                // `faulting(_:orphaning:)` fails its promise. Other commands may complete.
                 if case .expectingLiteralContinuationRequest(let context) = self.state, tagged.tag == context.tag {
                     throw UnexpectedResponse(kind: .taggedWhileExpectingContinuationRequest)
                 }
@@ -405,23 +424,29 @@ struct ClientStateMachine {
                 )
             }
         }
-        return []
+        return Effects()
     }
 
-    /// Tells the state machine that the client would like to send a command.
-    /// We then return any chunks that can be written.
-    mutating func sendCommand(
-        _ command: CommandStreamPart,
-        promise: EventLoopPromise<Void>? = nil
-    ) throws -> OutboundAction? {
-        guard
-            self.state != .error
-        else { throw InvalidClientState() }
+    /// Tells the state machine that the client would like to send a command. Its effects write what
+    /// can be written right away.
+    ///
+    /// A part the state machine refuses is rejected with the *written* part's promise, even when an
+    /// older queued part is the one refused. Attributing it correctly is #858 stage 4.
+    mutating func sendCommand(_ command: CommandStreamPart, promise: P? = nil) -> Effects {
+        do {
+            return try self._sendCommand(command, promise: promise)
+        } catch {
+            return Effects(completions: [.reject(promise, error)])
+        }
+    }
+
+    private mutating func _sendCommand(_ command: CommandStreamPart, promise: P?) throws -> Effects {
+        guard !self.hasFailed else { throw InvalidClientState() }
 
         // The server rejected the IDLE this DONE would end, so there's nothing to write.
-        if self.state == .idleRejected, command == .idleDone {
+        if case .idleRejected = self.state, command == .idleDone {
             self.state = .expectingNormalResponse
-            return .succeed(promise)
+            return Effects(completions: [.succeed(promise)])
         }
 
         if let tag = command.tag {
@@ -433,14 +458,12 @@ struct ClientStateMachine {
         self.queuedCommands.append((command, promise))
 
         // Sends the oldest queued command; its promise is never completed if that throws. See #858.
-        if let result = try self.sendNextCommand() {
-            // There can only be one chunk
-            // 1. if first has a continuation then we will be in the continuation state
-            // 2. if first doesn't have a continuation then there won't be a next chunk
-            precondition(result.chunks.count == 1)
-            return .write(result.chunks.first!)
-        }
-        return nil
+        guard let result = try self.sendNextCommand() else { return Effects() }
+        // There can only be one chunk
+        // 1. if first has a continuation then we will be in the continuation state
+        // 2. if first doesn't have a continuation then there won't be a next chunk
+        precondition(result.chunks.count == 1)
+        return Effects(writes: result.chunks)
     }
 
     /// Mark the back of the current command queue, and write up to and including
@@ -448,25 +471,24 @@ struct ClientStateMachine {
     /// Note that we might not actually reach the mark as we may encounter a command
     /// that requires a continuation request.
     ///
-    /// Returns what can be written right away: commands a continuation request released before
-    /// they were flushed, e.g. a `DONE` written before the server's `+`, but flushed after it.
-    mutating func flush() throws -> [OutgoingChunk] {
+    /// Its effects write what can be written right away: commands a continuation request released
+    /// before they were flushed, e.g. a `DONE` written before the server's `+`, but flushed after it.
+    mutating func flush() -> Effects {
         self.queuedCommands.mark()
-        guard self.state != .error, !self.isWaitingForContinuationRequest, !self.queuedCommands.isEmpty else {
-            return []
+        guard !self.hasFailed, !self.isWaitingForContinuationRequest, !self.queuedCommands.isEmpty else {
+            return Effects()
         }
         do {
             // Promises dequeued before a throw are never completed; see #858.
-            return try self.extractSendableChunks().chunks
+            return try Effects(writes: self.extractSendableChunks().chunks)
         } catch {
             self.state = .error
-            throw error
+            return Effects(fault: Fault(error: error))
         }
     }
 
-    /// Returns all of the promises for the writes that have not yet completed.
-    /// These should probably be failed.
-    mutating func channelInactive() -> [EventLoopPromise<Void>] {
+    /// Fails every promise of a write that has not completed yet.
+    mutating func channelInactive() -> Effects {
         var activeEncodeContext: ActiveEncodeContext?
         switch self.state {
         case .expectingNormalResponse, .idleRejected, .error, .appending, .authenticating, .idle:
@@ -480,20 +502,36 @@ struct ClientStateMachine {
         // to move to the error state so that nothing else is sent
         self.state = .error
 
-        var promises: [EventLoopPromise<Void>] = []
+        var completions: [Completion] = []
         if let promise = activeEncodeContext?.drop() {
-            promises.append(promise)
+            completions.append(.fail(promise, ChannelError.ioOnClosedChannel))
         }
+        for case (_, let promise?) in self.queuedCommands {
+            completions.append(.fail(promise, ChannelError.ioOnClosedChannel))
+        }
+        return Effects(completions: completions)
+    }
 
-        promises.append(contentsOf: self.queuedCommands.compactMap(\.1))
-        return promises
+    /// Whether the connection failed; nothing more is sent.
+    private var hasFailed: Bool {
+        guard case .error = self.state else { return false }
+        return true
     }
 }
+
+extension ClientStateMachine.ActiveEncodeContext: Equatable where P: Equatable {
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.buffer == rhs.buffer && lhs.upcoming == rhs.upcoming && lhs.tag == rhs.tag
+            && lhs.promise == rhs.promise
+    }
+}
+
+extension ClientStateMachine.State: Equatable where P: Equatable {}
 
 extension ClientStateMachine.State {
     /// The promise of a part whose literal awaits `+`. A `receive*` transition that throws from here
     /// drops it uncompleted: the context is discarded, or its next chunk was taken but not returned.
-    fileprivate var pendingLiteralPromise: EventLoopPromise<Void>? {
+    fileprivate var pendingLiteralPromise: P? {
         switch self {
         case .expectingLiteralContinuationRequest(let context), .appendingLiteral(_, let context):
             context.promise
@@ -508,17 +546,17 @@ extension ClientStateMachine.State {
 extension ClientStateMachine {
     private mutating func receiveContinuationRequest_appending(
         request: ContinuationRequest
-    ) throws -> ContinuationRequestAction {
+    ) throws -> Effects {
         guard case .appending(var appendingStateMachine) = self.state
         else {
             preconditionFailure("Invalid state: \(self.state)")
         }
         try appendingStateMachine.receiveContinuationRequest(request)
         self.state = .appending(appendingStateMachine)
-        return try .sendChunks(self.extractSendableChunks().chunks)
+        return try Effects(writes: self.extractSendableChunks().chunks, forward: .continuationRequest)
     }
 
-    private mutating func receiveContinuationRequest_appendingLiteral() throws -> ContinuationRequestAction {
+    private mutating func receiveContinuationRequest_appendingLiteral() throws -> Effects {
         guard case .appendingLiteral(let appendingStateMachine, var context) = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
         }
@@ -526,15 +564,15 @@ extension ClientStateMachine {
         let chunk = self.handOutAppendChunk(next, nextStep, context: context, append: appendingStateMachine)
         guard case .appending = self.state else {
             // Another literal in the same part.
-            return .sendChunks([chunk])
+            return Effects(writes: [chunk], forward: .continuationRequest)
         }
         // Promises dequeued before a throw are never completed; see #858.
-        return try .sendChunks([chunk] + self.extractSendableChunks().chunks)
+        return try Effects(writes: [chunk] + self.extractSendableChunks().chunks, forward: .continuationRequest)
     }
 
     private mutating func receiveContinuationRequest_expectingLiteralContinuationRequest(
         request: ContinuationRequest
-    ) throws -> ContinuationRequestAction {
+    ) throws -> Effects {
         guard case .expectingLiteralContinuationRequest(let context) = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
         }
@@ -543,12 +581,15 @@ extension ClientStateMachine {
         // or `.expectingLiteralContinuationRequest` for the next literal.
         self.state = .expectingNormalResponse
         // Promises dequeued before a throw are never completed; see #858.
-        return try .sendChunks(self.extractSendableChunks(currentContext: context).chunks)
+        return try Effects(
+            writes: self.extractSendableChunks(currentContext: context).chunks,
+            forward: .continuationRequest
+        )
     }
 
     private mutating func receiveContinuationRequest_authenticating(
         request: ContinuationRequest
-    ) throws -> ContinuationRequestAction {
+    ) throws -> Effects {
         guard case .authenticating(var authenticatingStateMachine) = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
         }
@@ -562,12 +603,12 @@ extension ClientStateMachine {
             try authenticatingStateMachine.receiveContinuationRequest(.data(bytes))
             self.state = .authenticating(authenticatingStateMachine)
         }
-        return .fireAuthenticationChallenge
+        return Effects(forward: .authenticationChallenge)
     }
 
     private mutating func receiveContinuationRequest_idle(
         request: ContinuationRequest
-    ) throws -> ContinuationRequestAction {
+    ) throws -> Effects {
         guard case .idle(var idleStateMachine) = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
         }
@@ -577,22 +618,22 @@ extension ClientStateMachine {
         self.state = .idle(idleStateMachine)
         // A DONE held back for the confirmation, and what was queued behind it, can go out now.
         // Promises dequeued before a throw are never completed; see #858.
-        return try .fireIdleStarted(self.extractSendableChunks().chunks)
+        return try Effects(writes: self.extractSendableChunks().chunks, forward: .idleStarted)
     }
 
     /// The server rejected IDLE, so a `DONE` for it has nothing to end: drop a held one, and send
     /// what was queued behind it.
-    private mutating func idleWasRejected() throws -> [OutboundAction] {
-        var actions: [OutboundAction] = []
+    private mutating func idleWasRejected() throws -> Effects {
+        var completions: [Completion] = []
         if self.queuedCommands.first?.0 == .idleDone {
             let (_, promise) = self.queuedCommands.popFirst()!
-            actions.append(.succeed(promise))
+            completions.append(.succeed(promise))
             self.state = .expectingNormalResponse
         } else {
             self.state = .idleRejected
         }
         // Promises dequeued before a throw are never completed; see #858.
-        return try actions + self.extractSendableChunks().chunks.map(OutboundAction.write)
+        return try Effects(writes: self.extractSendableChunks().chunks, completions: completions)
     }
 }
 
@@ -601,7 +642,7 @@ extension ClientStateMachine {
 extension ClientStateMachine {
     private mutating func sendTaggedCommand(
         _ command: TaggedCommand,
-        promise: EventLoopPromise<Void>?
+        promise: P?
     ) throws -> SendableChunks {
         guard case .expectingNormalResponse = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
@@ -635,7 +676,7 @@ extension ClientStateMachine {
 
     private mutating func sendAppendCommand(
         _ command: AppendCommand,
-        promise: EventLoopPromise<Void>?
+        promise: P?
     ) throws -> SendableChunks {
         guard case .expectingNormalResponse = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
@@ -657,11 +698,11 @@ extension ClientStateMachine {
     /// Moves to the state that follows `chunk`, just taken from an APPEND part's `context`, and
     /// returns the chunk to write.
     private mutating func handOutAppendChunk(
-        _ chunk: OutgoingChunk,
+        _ chunk: OutgoingChunk<P>,
         _ nextStep: CommandEncodeBuffer.NextStep,
         context: ActiveEncodeContext,
         append: Append
-    ) -> OutgoingChunk {
+    ) -> OutgoingChunk<P> {
         switch nextStep {
         case .proceed:
             self.state = .appending(append)
@@ -688,12 +729,12 @@ extension ClientStateMachine {
     /// or encounter a command that requires a continuation request to complete.
 
     struct SendableChunks {
-        var chunks: [OutgoingChunk]
+        var chunks: [OutgoingChunk<P>]
         var nextContext: ActiveEncodeContext?
     }
 
     private mutating func extractSendableChunks(currentContext: ActiveEncodeContext? = nil) throws -> SendableChunks {
-        var results: [OutgoingChunk] = []
+        var results: [OutgoingChunk<P>] = []
         if var currentContext = currentContext {
             let chunk = currentContext.nextChunk().chunk
             guard chunk.shouldSucceedPromise else {
@@ -769,7 +810,7 @@ extension ClientStateMachine {
 
     private mutating func sendNextCommand(
         _ command: CommandStreamPart,
-        promise: EventLoopPromise<Void>?
+        promise: P?
     ) throws -> SendableChunks? {
         switch self.state {
         case .expectingNormalResponse:
@@ -805,7 +846,7 @@ extension ClientStateMachine {
     /// to send, or we find a chunk that requires a continuation request.
     private mutating func sendNextCommand_expectingNormalResponse(
         command: CommandStreamPart,
-        promise: EventLoopPromise<Void>?
+        promise: P?
     ) throws -> SendableChunks {
         guard case .expectingNormalResponse = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
@@ -829,7 +870,7 @@ extension ClientStateMachine {
     /// to wait for a continuation request.
     private mutating func sendNextCommand_idle(
         command: CommandStreamPart,
-        promise: EventLoopPromise<Void>?
+        promise: P?
     ) throws -> SendableChunks {
         guard case .idle(var idleStateMachine) = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
@@ -848,7 +889,7 @@ extension ClientStateMachine {
     /// no need to wait for a continuation request.
     private mutating func sendNextCommand_authenticating(
         command: CommandStreamPart,
-        promise: EventLoopPromise<Void>?
+        promise: P?
     ) throws -> SendableChunks {
         guard case .authenticating(var authenticatingStateMachine) = self.state else {
             preconditionFailure("Invalid state: \(self.state)")
@@ -875,7 +916,7 @@ extension ClientStateMachine {
     /// request, otherwise we can send the command and continue.
     private mutating func sendNextCommand_appending(
         command: CommandStreamPart,
-        promise: EventLoopPromise<Void>?
+        promise: P?
     ) throws -> SendableChunks? {
         guard case .appending(var appendingStateMachine) = self.state
         else {
