@@ -537,6 +537,17 @@ struct IMAPClientHandlerPromiseTests {
         #expect(handler.bufferedInputByteCount == 0)
     }
 
+    @Test("`* BYE` parses as an untagged status, not `.fatal`: no fault; the server closes")
+    func byeIsNotFatal() {
+        let handler = IMAPClientHandler()
+        let session = Session(handler: handler)
+        let bye = Response.untagged(.conditionalState(.bye(.init(text: "bye"))))
+        session.read("* BYE bye\r\n* 1 EXI")
+        session.expectForwarded([bye])
+        #expect(handler.bufferedInputByteCount > 0)
+        #expect(session.channel.isActive)
+    }
+
     @Test("a fault on write discards a partial response")
     func writeFaultDiscardsPartialResponse() {
         let handler = IMAPClientHandler()

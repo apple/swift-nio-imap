@@ -398,7 +398,8 @@ struct ClientStateMachine<P> {
         var effects = Effects(forward: .response)
         if case .fatal = response {
             // The server is closing the connection, whatever the state: forward its reason, and fail
-            // what's pending with what a write after this would get.
+            // what's pending with what a write after this would get. `ResponseDecoder` never produces
+            // `.fatal`: it parses `* BYE` as `.untagged(.conditionalState(.bye))`.
             self.tearDown(InvalidClientState(), culprit: .none, report: .silent, effects: &effects)
             return effects
         }
@@ -535,8 +536,9 @@ struct ClientStateMachine<P> {
         return self.tearingDown(error, culprit: .none, report: .silent)
     }
 
-    /// Whether the connection failed: input is dropped, nothing more is written, and the handler
-    /// neither flushes nor keeps the channel open.
+    /// Whether the connection failed: the handler drops later input, writes and flushes nothing more,
+    /// and, if the failure was fired, closes the channel. A silent one, `.fatal`, leaves closing to
+    /// the server.
     var hasFailed: Bool {
         guard case .error = self.state else { return false }
         return true
