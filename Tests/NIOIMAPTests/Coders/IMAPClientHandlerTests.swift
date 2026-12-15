@@ -687,7 +687,9 @@ struct IMAPClientHandlerTests {
     func earlyAuthenticationResponseFailsWrite() {
         var helper = Helper()
 
-        helper.writeOutbound(.tagged(.init(tag: "A1", command: .authenticate(mechanism: .init("PLAIN")!, initialResponse: nil))))
+        helper.writeOutbound(
+            .tagged(.init(tag: "A1", command: .authenticate(mechanism: .init("PLAIN")!, initialResponse: nil)))
+        )
         helper.expectOutboundString("A1 AUTHENTICATE PLAIN\r\n")
         helper.writeInbound("+ \r\n")
         helper.writeOutbound(.continuationResponse("r1"))
