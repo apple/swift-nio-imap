@@ -24,6 +24,7 @@ import Testing
 // flushes and server input, then flushes and closes, and checks:
 // - every write's future completed;
 // - a fault closed the channel;
+// - no tagged response is forwarded for a command not yet sent;
 // - the outbound bytes, parsed with `CommandParser`, are the succeeded parts in write order — so a
 //   succeeded part was written, and a rejected one never was;
 // - nothing is flushed after a fault, a rejected write included (#858: a rejected write is a client
@@ -112,6 +113,7 @@ extension IMAPClientHandlerPropertyTests {
         case unacceptedPartOnWire = "a part on the wire did not succeed"
         case bytesAfterFault = "bytes flushed after a connection fault"
         case openAfterFault = "the channel is open after a fault was fired"
+        case unsentAnswered = "a response for an unsent command was forwarded"
         case harness = "the channel threw"
 
         var description: String { self.rawValue }
@@ -164,6 +166,8 @@ extension IMAPClientHandlerPropertyTests {
         /// Flushed bytes: what the server received.
         private(set) var bytes = ByteBuffer()
         private(set) var writes: [String] = []
+        /// Every write the handler handed on, flushed or not.
+        private(set) var handedOn: [String] = []
         private var unflushed: [(ByteBuffer, EventLoopPromise<Void>?)] = []
 
         init(downstream: Downstream) {
@@ -172,6 +176,7 @@ extension IMAPClientHandlerPropertyTests {
 
         func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
             let buffer = self.unwrapOutboundIn(data)
+            self.handedOn.append(String(buffer: buffer))
             self.unflushed.append((buffer, promise))
             guard self.downstream == .reentrantContinuation, String(buffer: buffer).hasSuffix(Self.literalHeaderSuffix)
             else { return }
@@ -214,9 +219,15 @@ extension IMAPClientHandlerPropertyTests {
             self.tap = tap
         }
 
+        /// Tagged responses forwarded for a command the handler never handed on.
+        private(set) var unsentAnswered: [Response] = []
+
         func channelRead(context: ChannelHandlerContext, data: NIOAny) {
             let response = self.unwrapInboundIn(data)
             self.responses.append(response)
+            if let tag = response.tag, !self.tap.handedOn.contains(where: { $0.hasPrefix("\(tag) ") }) {
+                self.unsentAnswered.append(response)
+            }
             if case .fatal = response {
                 self.markFault()
             }
@@ -384,6 +395,10 @@ extension IMAPClientHandlerPropertyTests {
             let outcomes = self.written.map { IMAPClientHandlerPropertyTests.outcome(of: $0.future) }
             for (write, outcome) in zip(self.written, outcomes) where outcome == nil {
                 self.violations.append(Violation(invariant: .pendingAfterClose, detail: "op \(write.step)"))
+            }
+
+            for response in self.recorder.unsentAnswered {
+                self.violations.append(Violation(invariant: .unsentAnswered, detail: "\(response)"))
             }
 
             if let bytesAtFault = self.recorder.bytesAtFault, self.tap.bytes.readableBytes > bytesAtFault {
@@ -561,6 +576,8 @@ extension IMAPClientHandlerPropertyTests {
             case parseError
             case bye
             case literalRejected
+            /// A tagged response for a command still queued in the handler.
+            case unsentTag
         }
 
         private static let messageBytes: IMAPBuffer = "abc"
@@ -755,11 +772,15 @@ extension IMAPClientHandlerPropertyTests {
 
         private mutating func fault(tap: WireTap) -> Op {
             let pendingLiteral = self.running.first { $0.kind == .literal && !$0.answered }
+            let unsent = self.running.first { command in
+                !tap.handedOn.contains { $0.hasPrefix("\(command.tag) ") }
+            }
             let available = Fault.allCases.filter { fault in
                 switch fault {
                 case .unknownTag, .parseError, .bye: true
                 case .strayContinuation: self.awaitingContinuation.isEmpty
                 case .literalRejected: pendingLiteral != nil
+                case .unsentTag: unsent != nil
                 }
             }
             switch available[Int.random(in: 0..<available.count, using: &self.random)] {
@@ -773,6 +794,8 @@ extension IMAPClientHandlerPropertyTests {
                 return .read("* BYE bye\r\n")
             case .literalRejected:
                 return .read("\(pendingLiteral!.tag) NO literal rejected\r\n")
+            case .unsentTag:
+                return .read("\(unsent!.tag) OK unsent\r\n")
             }
         }
 

@@ -488,6 +488,45 @@ struct IMAPClientHandlerPromiseTests {
         return renderings.contains { rendering in needles.contains { rendering.contains($0) } }
     }
 
+    // MARK: Responses for unsent commands
+
+    @Test("a tagged response for a command still queued fails the connection; the command is never sent")
+    func responseForUnsentCommand() {
+        let session = Session()
+        let a1 = session.write(Self.login("A1"))
+        let a2 = session.write(.tagged(.init(tag: "A2", command: .select(.inbox))))
+        session.expectWire([Self.loginHead])
+
+        let fault = UnexpectedResponse.Kind.commandCompletionWithUnknownTag(tag: "A2")
+        session.read("A2 OK [READ-WRITE] done\r\n", faultingWith: fault)
+        session.expectForwarded([])
+        session.expectFailed(a1, fault: fault)
+        session.expectFailed(a2, with: InvalidClientState.self)
+        #expect(!session.channel.isActive)
+
+        session.read("+ ok\r\n")
+        session.expectWire([])
+        session.finish([a1, a2])
+    }
+
+    @Test("a tagged response for a command sent before the queued ones is forwarded")
+    func responseForSentCommandWhileQueued() {
+        let session = Session()
+        let a0 = session.write(.tagged(.init(tag: "A0", command: .noop)))
+        let a1 = session.write(Self.login("A1"))
+        let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
+        session.expectWire(["A0 NOOP\r\n", Self.loginHead])
+
+        session.read("A0 OK done\r\n")
+        session.expectForwarded([.ok("A0")])
+
+        session.read("+ ok\r\n")
+        session.expectWire([Self.loginTail, "A2 NOOP\r\n"])
+        session.read("A1 OK done\r\nA2 OK done\r\n")
+        session.expectForwarded([.ok("A1"), .ok("A2")])
+        session.finish([a0, a1, a2])
+    }
+
     // MARK: Discarding input on a fault
 
     @Test("a fault mid-read discards the rest of the read")

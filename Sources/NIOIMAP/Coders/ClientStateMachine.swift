@@ -394,7 +394,9 @@ struct ClientStateMachine<P> {
             return effects
         }
         if let tag = response.tag {
-            guard self.activeCommandTags.remove(tag) != nil else {
+            // A tag is active from its write on, but a part still queued hasn't been sent: the server
+            // can't answer it.
+            guard !self.isQueued(tag), self.activeCommandTags.remove(tag) != nil else {
                 throw UnexpectedResponse(
                     kind: .commandCompletionWithUnknownTag(tag: tag)
                 )
@@ -734,6 +736,13 @@ extension ClientStateMachine {
                 return
             }
         }
+    }
+
+    /// Whether the command tagged `tag` waits in the queue, unsent. The queue only fills while blocked
+    /// on `+`, so it's usually empty.
+    private func isQueued(_ tag: Command.Tag) -> Bool {
+        guard !self.queuedCommands.isEmpty else { return false }
+        return self.queuedCommands.contains { $0.0.tag == tag }
     }
 
     /// Whether the part heading the queue goes out within `limit`. A `DONE` absorbed for a rejected
