@@ -67,10 +67,9 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
             try self.decoder.process(buffer: data) { response in
                 try self.handleResponseOrContinuationRequest(response, context: context)
             }
-        } catch let error as UnexpectedResponse {
-            error.activePromise?.fail(error)
-            context.fireErrorCaught(error)
         } catch {
+            // A fault while a literal awaited `+` orphans its write.
+            self.state.takeFaultedPromise()?.fail(error)
             context.fireErrorCaught(error)
         }
     }

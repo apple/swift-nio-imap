@@ -31,6 +31,8 @@ import Testing
 @Suite("IMAPClientHandler promises")
 struct IMAPClientHandlerPromiseTests {
     private static let knownIssue: Comment = "#858 write-promise ownership"
+    private static let queuedTeardownKnownIssue: Comment = "#858: queued parts fail at close, not at the fault"
+    private static let dropAfterFaultKnownIssue: Comment = "#858: input after a fault fires another error"
 
     /// `A1 LOGIN {2}\r\n` waits for `+` before `å "hey"\r\n`.
     private static func login(_ tag: Command.Tag) -> CommandStreamPart {
@@ -62,23 +64,34 @@ struct IMAPClientHandlerPromiseTests {
 
     @Test("L2: an unknown tag while a literal is pending fails the literal's promise")
     func l2UnknownTagWhileLiteralPending() {
-        withKnownIssue(Self.knownIssue) {
-            let session = Session()
-            let a1 = session.write(Self.login("A1"))
-            session.expectWire([Self.loginHead])
+        let session = Session()
+        let a1 = session.write(Self.login("A1"))
+        session.expectWire([Self.loginHead])
 
-            let fault = UnexpectedResponse.Kind.commandCompletionWithUnknownTag(tag: "A9")
-            session.read("A9 OK x\r\n", faultingWith: fault)
-            session.expectForwarded([])
-            session.expectFailed(a1, fault: fault)
+        let fault = UnexpectedResponse.Kind.commandCompletionWithUnknownTag(tag: "A9")
+        session.read("A9 OK x\r\n", faultingWith: fault)
+        session.expectForwarded([])
+        session.expectFailed(a1, fault: fault)
 
-            // The connection is dead: later writes are rejected.
-            let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
-            session.expectCaught(InvalidClientState.self)
-            session.expectFailed(a2, with: InvalidClientState.self)
-            session.expectWire([])
-            session.finish([a1, a2])
-        }
+        // The connection is dead: later writes are rejected.
+        let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
+        session.expectCaught(InvalidClientState.self)
+        session.expectFailed(a2, with: InvalidClientState.self)
+        session.expectWire([])
+        session.finish([a1, a2])
+    }
+
+    @Test("L2: an unknown tag while APPEND's mailbox literal is pending fails the part's promise")
+    func l2UnknownTagWhileAppendLiteralPending() {
+        let session = Session()
+        let start = session.write(.append(.start(tag: "A1", appendingTo: .init("å"))))
+        session.expectWire(["A1 APPEND {2}\r\n"])
+
+        let fault = UnexpectedResponse.Kind.commandCompletionWithUnknownTag(tag: "A9")
+        session.read("A9 OK x\r\n", faultingWith: fault)
+        session.expectForwarded([])
+        session.expectFailed(start, fault: fault)
+        session.finish([start])
     }
 
     @Test("L3/F2: an unflushed part left behind by `+` is sent or rejected by the next write, in order")
@@ -126,68 +139,109 @@ struct IMAPClientHandlerPromiseTests {
     // Flips when graceful RFC 3501 §7.5 literal rejection lands.
     @Test("L6a: a tagged NO instead of `+` fails the literal and what is queued behind it")
     func l6aLiteralRejectedWithQueuedPart() {
-        withKnownIssue(Self.knownIssue) {
-            let session = Session()
-            let a1 = session.write(Self.login("A1"))
-            let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
-            session.expectWire([Self.loginHead])
+        let session = Session()
+        let a1 = session.write(Self.login("A1"))
+        let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
+        session.expectWire([Self.loginHead])
 
-            let fault = UnexpectedResponse.Kind.taggedWhileExpectingContinuationRequest
-            session.read("A1 NO rejected\r\n", faultingWith: fault)
-            session.expectForwarded([])
-            session.expectFailed(a1, fault: fault)
+        let fault = UnexpectedResponse.Kind.taggedWhileExpectingContinuationRequest
+        session.read("A1 NO rejected\r\n", faultingWith: fault)
+        session.expectForwarded([])
+        session.expectFailed(a1, fault: fault)
+        withKnownIssue(Self.queuedTeardownKnownIssue) {
             session.expectFailed(a2, fault: fault)
-            session.finish([a1, a2])
         }
+        session.finish([a1, a2])
     }
 
     // Flips when graceful RFC 3501 §7.5 literal rejection lands.
     @Test("L6b: a tagged NO instead of `+` while another command runs fails the literal; later input is dropped")
     func l6bLiteralRejectedWhileOtherCommandRuns() {
-        withKnownIssue(Self.knownIssue) {
-            let session = Session()
-            let a0 = session.write(.tagged(.init(tag: "A0", command: .noop)))
-            let a1 = session.write(Self.login("A1"))
-            let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
-            session.expectWire(["A0 NOOP\r\n", Self.loginHead])
-            session.expectSucceeded(a0)
+        let session = Session()
+        let a0 = session.write(.tagged(.init(tag: "A0", command: .noop)))
+        let a1 = session.write(Self.login("A1"))
+        let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
+        session.expectWire(["A0 NOOP\r\n", Self.loginHead])
+        session.expectSucceeded(a0)
 
-            let fault = UnexpectedResponse.Kind.taggedWhileExpectingContinuationRequest
-            session.read("A1 NO rejected\r\n", faultingWith: fault)
-            session.expectFailed(a1, fault: fault)
+        let fault = UnexpectedResponse.Kind.taggedWhileExpectingContinuationRequest
+        session.read("A1 NO rejected\r\n", faultingWith: fault)
+        session.expectFailed(a1, fault: fault)
+        withKnownIssue(Self.queuedTeardownKnownIssue) {
             session.expectFailed(a2, fault: fault)
-
-            // After a fault, input is dropped: neither forwarded nor a second error.
-            session.read("A0 OK done\r\n")
-            session.expectForwarded([])
-            session.finish([a0, a1, a2])
         }
+
+        // After a fault, input is dropped: neither forwarded nor a second error.
+        withKnownIssue(Self.dropAfterFaultKnownIssue) {
+            session.read("A0 OK done\r\n")
+        }
+        session.expectForwarded([])
+        session.finish([a0, a1, a2])
     }
 
     // Flips when graceful RFC 3501 §7.5 literal rejection lands.
     @Test("L6c: APPEND's message literal answered with a tagged NO fails the queued parts at once")
     func l6cAppendLiteralRejected() {
-        withKnownIssue(Self.knownIssue) {
-            let session = Session()
-            let start = session.write(.append(.start(tag: "A1", appendingTo: .inbox)))
-            let begin = session.write(
-                .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 3))))
-            )
-            let bytes = session.write(.append(.messageBytes("abc")))
-            let end = session.write(.append(.endMessage))
-            let finish = session.write(.append(.finish))
-            session.expectWire(["A1 APPEND \"INBOX\"", " {3}\r\n"])
-            session.expectSucceeded(start)
-            session.expectSucceeded(begin)
+        let session = Session()
+        let start = session.write(.append(.start(tag: "A1", appendingTo: .inbox)))
+        let begin = session.write(
+            .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 3))))
+        )
+        let bytes = session.write(.append(.messageBytes("abc")))
+        let end = session.write(.append(.endMessage))
+        let finish = session.write(.append(.finish))
+        session.expectWire(["A1 APPEND \"INBOX\"", " {3}\r\n"])
+        session.expectSucceeded(start)
+        session.expectSucceeded(begin)
 
-            let fault = UnexpectedResponse.Kind.appendNotWaitingForTaggedResponse
-            session.read("A1 NO [OVERQUOTA] too big\r\n", faultingWith: fault)
-            session.expectForwarded([])
+        let fault = UnexpectedResponse.Kind.appendNotWaitingForTaggedResponse
+        session.read("A1 NO [OVERQUOTA] too big\r\n", faultingWith: fault)
+        session.expectForwarded([])
+        withKnownIssue(Self.queuedTeardownKnownIssue) {
             for queued in [bytes, end, finish] {
                 session.expectFailed(queued, fault: fault)
             }
-            session.finish([start, begin, bytes, end, finish])
         }
+        session.finish([start, begin, bytes, end, finish])
+    }
+
+    @Test("a literal's `+` that releases an APPEND keeps the APPEND's state")
+    func continuationReleasingAppend() {
+        let session = Session()
+        let a1 = session.write(Self.login("A1"))
+        let start = session.write(.append(.start(tag: "A2", appendingTo: .inbox)))
+        let begin = session.write(
+            .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 3))))
+        )
+        let bytes = session.write(.append(.messageBytes("abc")))
+        let end = session.write(.append(.endMessage))
+        let finish = session.write(.append(.finish))
+        session.expectWire([Self.loginHead])
+
+        // LOGIN's `+` releases the APPEND up to its message literal.
+        session.read("+ ok\r\n")
+        session.expectWire([Self.loginTail, "A2 APPEND \"INBOX\"", " {3}\r\n"])
+        for released in [a1, start, begin] {
+            session.expectSucceeded(released)
+        }
+        for held in [bytes, end, finish] {
+            session.expectPending(held)
+        }
+
+        // The message's `+` releases the rest of the APPEND.
+        session.read("+ ok\r\n")
+        session.expectWire(["abc", "", "\r\n"])
+        for released in [bytes, end, finish] {
+            session.expectSucceeded(released)
+        }
+
+        session.read("A1 OK done\r\nA2 OK done\r\n")
+        session.expectForwarded([.ok("A1"), .ok("A2")])
+
+        let a3 = session.write(.tagged(.init(tag: "A3", command: .noop)))
+        session.expectWire(["A3 NOOP\r\n"])
+        session.expectSucceeded(a3)
+        session.finish([a1, start, begin, bytes, end, finish, a3])
     }
 
     @Test("L7: rejected IDLE absorbs the first held DONE and rejects the second; the NO is forwarded")

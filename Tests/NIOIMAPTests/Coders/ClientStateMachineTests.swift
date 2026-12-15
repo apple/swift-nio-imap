@@ -1189,4 +1189,73 @@ extension ClientStateMachineTests {
         #expect(throws: InvalidCommandForState.self) { try stateMachine.receiveContinuationRequest(Self.idleStarted) }
         #expect(stateMachine.state == .error)
     }
+
+    /// `.expectingLiteralContinuationRequest` for `A1 LOGIN {2}`, but with `A1` not running.
+    private static func literalWithoutRunningCommand() throws -> ClientStateMachine.State {
+        var other = makeStateMachine()
+        _ = try other.sendCommand(.tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))))
+        return other.state
+    }
+
+    // Unreachable through the handler: the literal's own running tag keeps IDLE and AUTHENTICATE from
+    // pipelining behind it. Injects a literal whose command isn't running, so the `+` releases them.
+    @Test("a literal's `+` that releases IDLE keeps the IDLE's state")
+    func continuationReleasingIdle() throws {
+        var stateMachine = makeStateMachine()
+        stateMachine.state = try Self.literalWithoutRunningCommand()
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .idleStart))) == nil)
+        #expect(try stateMachine.flush() == [])
+
+        _ = try stateMachine.receiveContinuationRequest(.data("ok"))
+        guard case .idle = stateMachine.state else {
+            Issue.record("Should be idling, not \(stateMachine.state)")
+            return
+        }
+        guard case .fireIdleStarted = try stateMachine.receiveContinuationRequest(Self.idleStarted) else {
+            Issue.record("IDLE confirmation should be forwarded")
+            return
+        }
+        #expect(try stateMachine.sendCommand(.idleDone)?.chunk != nil)
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok))) == [])
+        #expect(stateMachine.state == .expectingNormalResponse)
+    }
+
+    @Test("a literal's `+` that releases AUTHENTICATE keeps the AUTHENTICATE's state")
+    func continuationReleasingAuthenticate() throws {
+        var stateMachine = makeStateMachine()
+        stateMachine.state = try Self.literalWithoutRunningCommand()
+        let authenticate = Command.authenticate(mechanism: .gssAPI, initialResponse: nil)
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: authenticate))) == nil)
+        #expect(try stateMachine.flush() == [])
+
+        _ = try stateMachine.receiveContinuationRequest(.data("ok"))
+        guard case .authenticating = stateMachine.state else {
+            Issue.record("Should be authenticating, not \(stateMachine.state)")
+            return
+        }
+        #expect(try stateMachine.receiveContinuationRequest(.data("c1")) == .fireAuthenticationChallenge)
+        #expect(try stateMachine.sendCommand(.continuationResponse("r1"))?.chunk != nil)
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: Self.ok))) == [])
+        #expect(stateMachine.state == .expectingNormalResponse)
+    }
+
+    /// The parser never produces `Response.fatal`, so this drives the state machine directly.
+    @Test("a fatal response while a literal awaits `+` hands back the literal's promise")
+    func fatalWhileLiteralPendingHandsBackPromise() throws {
+        let eventLoop = EmbeddedEventLoop()
+        let promise = eventLoop.makePromise(of: Void.self)
+        defer { promise.fail(ChannelError.ioOnClosedChannel) }
+        var stateMachine = makeStateMachine()
+        _ = try stateMachine.sendCommand(
+            .tagged(.init(tag: "A1", command: .login(username: "å", password: "p"))),
+            promise: promise
+        )
+
+        #expect(throws: Never.self) { try stateMachine.receiveResponse(.fatal(.init(text: "Autologout"))) }
+        #expect(stateMachine.state == .error)
+        withKnownIssue("#858 stage 4: `.fatal` overwrites the literal's context") {
+            let handedBack = [stateMachine.takeFaultedPromise()].compactMap { $0 } + stateMachine.channelInactive()
+            #expect(handedBack.contains { $0.futureResult === promise.futureResult })
+        }
+    }
 }
