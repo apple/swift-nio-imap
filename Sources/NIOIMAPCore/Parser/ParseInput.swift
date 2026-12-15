@@ -433,6 +433,22 @@ extension ParseInput {
         }
     }
 
+    /// Throws ``ParseFailure/incomplete`` unless a line ending (CR or LF) is among the visible bytes.
+    ///
+    /// Guards a response line that cannot finish parsing before its ending arrives, for example
+    /// `* SEARCH 2 5 9\r\n`. Without it, a line spread over many reads is re-parsed from its start on
+    /// every read, which is quadratic in its length. `memchr` makes the check cheap.
+    ///
+    /// A CR is the likely hit, so the LF scan runs only when no CR is visible.
+    ///
+    /// - Returns: The distance to the first CR, or to the first LF if there is no CR.
+    @discardableResult
+    internal func requireVisibleLineEnding() throws(ParseFailure) -> Int {
+        if let distance = scanUntil(byte: UInt8(ascii: "\r")) { return distance }
+        if let distance = scanUntil(byte: UInt8(ascii: "\n")) { return distance }
+        throw .incomplete
+    }
+
     /// How many leading bytes satisfy `predicate`, or `nil` if *every* visible byte does.
     ///
     /// Non-consuming. `nil` means "the run might continue in bytes that have not arrived yet", which is

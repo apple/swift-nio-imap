@@ -1,8 +1,8 @@
 {
-  "mallocBytesCount" : 52862,
-  "mallocCountTotal" : 1015,
-  "objectAllocCount" : 1009,
-  "releaseCount" : 3427,
-  "retainCount" : 2079,
-  "retainReleaseDelta" : 339
+  "mallocBytesCount" : 52751,
+  "mallocCountTotal" : 1011,
+  "objectAllocCount" : 1007,
+  "releaseCount" : 3420,
+  "retainCount" : 2077,
+  "retainReleaseDelta" : 336
 }

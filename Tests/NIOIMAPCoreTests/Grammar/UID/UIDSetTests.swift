@@ -54,6 +54,83 @@ struct UIDSetTests {
         fixture.checkEncoding()
     }
 
+    // `init(_ ranges:)` must order and merge whatever it is given, not only the ascending, disjoint
+    // ranges a server usually sends.
+    @Test(
+        "init from ranges orders and merges",
+        arguments: [
+            ([3...3, 7...9, 12...12], "3,7:9,12"),
+            ([12...12, 3...3, 7...9], "3,7:9,12"),
+            ([5...10, 1...6], "1:10"),
+            ([1...3, 4...6], "1:6"),
+            ([4...4, 4...4, 2...2], "2,4"),
+            ([10...UID.max, 1...2, 3...3], "1:3,10:*"),
+            ([], ""),
+        ] as [([ClosedRange<UID>], String)]
+    )
+    func initFromRanges(_ ranges: [ClosedRange<UID>], _ expected: String) {
+        let set = MessageIdentifierSet(ranges.map { MessageIdentifierRange($0) })
+        #expect(set.debugDescription == expected)
+    }
+
+    // Sorted ranges that merge, then one out of order: the in-place merge has already overwritten the
+    // head of the array when it gives up, and the fallback must still see every range.
+    @Test("init from ranges: out-of-order range after merged ones")
+    func initFromRangesOutOfOrderAfterMerge() {
+        let set = MessageIdentifierSet(
+            [1...3, 2...6, 4...4, 20...21, 8...9, 30...30].map { MessageIdentifierRange<UID>($0) }
+        )
+        #expect(set.debugDescription == "1:6,8:9,20:21,30")
+    }
+
+    // The fuzz test below stays under 13 ranges; this is the shape of a real ESEARCH result.
+    @Test("init from thousands of ranges matches inserting each range")
+    func initFromManyRanges() {
+        let ranges = (0..<5_000).map { index -> ClosedRange<UID> in
+            let lower = UInt32(index * 4 + 1)
+            return UID(rawValue: lower)...UID(rawValue: lower + UInt32(index % 3))
+        }
+        var expected = RangeSet<MessageIdentificationShiftWrapper>()
+        for range in ranges {
+            expected.insert(contentsOf: Range(MessageIdentifierRange(range)))
+        }
+        #expect(MessageIdentifierSet(ranges.map { MessageIdentifierRange($0) })._ranges == expected)
+        #expect(MessageIdentifierSet(ranges.reversed().map { MessageIdentifierRange($0) })._ranges == expected)
+    }
+
+    // `init(_ ranges:)` has a fast path for sorted input and a fallback for the rest. Random small
+    // inputs — sorted and not, overlapping, adjacent, duplicated — must match one `insert` per range.
+    @Test("init from ranges matches inserting each range")
+    func initFromRangesMatchesInsert() {
+        // 64-bit LCG: deterministic, so a failure reproduces.
+        var state: UInt64 = 0x2545_F491_4F6C_DD1D
+        func next(_ bound: UInt32) -> UInt32 {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return UInt32(truncatingIfNeeded: state >> 33) % bound
+        }
+
+        for iteration in 0..<20_000 {
+            var ranges: [ClosedRange<UID>] = []
+            for _ in 0..<next(13) {
+                // Small values, so overlap and adjacency are common; sometimes up to `UID.max`.
+                let lower = 1 + next(40)
+                let upper = next(20) == 0 ? UInt32.max : lower + next(6)
+                ranges.append(UID(rawValue: lower)...UID(rawValue: upper))
+            }
+            if iteration % 2 == 0 {
+                ranges.sort { $0.lowerBound < $1.lowerBound }
+            }
+
+            var expected = RangeSet<MessageIdentificationShiftWrapper>()
+            for range in ranges {
+                expected.insert(contentsOf: Range(MessageIdentifierRange(range)))
+            }
+            let set = MessageIdentifierSet(ranges.map { MessageIdentifierRange($0) })
+            #expect(set._ranges == expected, "input \(ranges)")
+            if set._ranges != expected { return }
+        }
+    }
+
     @Test("min max")
     func minMax() {
         #expect(MessageIdentifierSet<UID>().min() == nil)

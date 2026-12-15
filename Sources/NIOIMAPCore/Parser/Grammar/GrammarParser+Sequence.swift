@@ -126,14 +126,28 @@ extension GrammarParser {
             )
         }
 
-        var output: [MessageIdentifierRange<T>] = [
-            try parseMessageIdentifierSet_element(buffer: &buffer, tracker: tracker)
-        ]
-        try buffer.parseZeroOrMore(into: &output, tracker: tracker) { buffer, tracker throws(ParseFailure) in
-            try buffer.matchFixed(",")
-            return try parseMessageIdentifierSet_element(buffer: &buffer, tracker: tracker)
+        let first = try parseMessageIdentifierSet_element(buffer: &buffer, tracker: tracker)
+        // A single element (for example, `UID FETCH 5`) needs no array. With nothing visible after it, fall
+        // through: the loop below reports the input as incomplete.
+        if let next = buffer.peek(at: 0), next != UInt8(ascii: ",") {
+            return MessageIdentifierSetNonEmpty(range: first)
         }
-        let set = MessageIdentifierSet(output)
+
+        // Collected as `MessageIdentifierSet` stores them, so building the set copies nothing.
+        var output = [Range(first)]
+        // The fast path takes well-formed `,n` / `,n:m` runs; whenever it stops (a region boundary, `*`),
+        // one generic element follows, then the fast path resumes.
+        while true {
+            buffer.parseCommaSeparatedNZRanges(appendingTo: &output) { Range(identifierBounds: $0) }
+            let next = try buffer.parseOptional(tracker: tracker) {
+                (buffer, tracker) throws(ParseFailure) -> MessageIdentifierRange<T> in
+                try buffer.matchFixed(",")
+                return try parseMessageIdentifierSet_element(buffer: &buffer, tracker: tracker)
+            }
+            guard let next else { break }
+            output.append(Range(next))
+        }
+        let set = MessageIdentifierSet<T>(shiftedRanges: consume output)
         guard let nonEmpty = MessageIdentifierSetNonEmpty(set: set) else {
             throw .mismatch("Sequence set is empty.")
         }

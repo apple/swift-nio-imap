@@ -77,10 +77,8 @@ public struct MessageIdentifierSet<IdentifierType: MessageIdentifier>: Hashable,
     /// Creates a new `MessageIdentifierSet` containing the `MessageIdentifier`s in the given ranges.
     @inlinable
     public init<S: Sequence>(_ ranges: S) where S.Element == MessageIdentifierRange<IdentifierType> {
-        self.init()
-        ranges.forEach {
-            self._ranges.insert(contentsOf: Range($0))
-        }
+        // See `makeRangeSet(_:)`: sorted input skips `RangeSet`'s sort and its per-range mallocs.
+        self._ranges = Self.makeRangeSet(ranges.map { Range($0) })
     }
 
     public init() {
