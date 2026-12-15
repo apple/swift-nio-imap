@@ -15,6 +15,11 @@
 import NIO
 import NIOIMAPCore
 
+/// A write that can't complete because the connection failed.
+///
+/// The error that failed the connection reaches `errorCaught`, and the write that caused it, if any.
+/// Every other pending or later write fails with this instead, which carries no payload: the original
+/// error may hold credentials or the server's bytes.
 public struct InvalidClientState: Error {
     public init() {}
 }
@@ -346,7 +351,7 @@ struct ClientStateMachine<P> {
         do {
             return try self._receiveContinuationRequest(req)
         } catch {
-            return self.tearingDown(error, report: .fire)
+            return self.tearingDown(error, culprit: .pendingLiteral, report: .fire)
         }
     }
 
@@ -375,7 +380,7 @@ struct ClientStateMachine<P> {
         do {
             return try self._receiveResponse(response)
         } catch {
-            return self.tearingDown(error, report: .fire)
+            return self.tearingDown(error, culprit: .pendingLiteral, report: .fire)
         }
     }
 
@@ -385,7 +390,7 @@ struct ClientStateMachine<P> {
         if case .fatal = response {
             // The server is closing the connection, whatever the state: forward its reason, and fail
             // what's pending with what a write after this would get.
-            self.tearDown(InvalidClientState(), report: .silent, effects: &effects)
+            self.tearDown(InvalidClientState(), culprit: .none, report: .silent, effects: &effects)
             return effects
         }
         if let tag = response.tag {
@@ -474,7 +479,12 @@ struct ClientStateMachine<P> {
         if let tag = command.tag {
             guard self.activeCommandTags.insert(tag).inserted else {
                 var effects = Effects()
-                self.tearDown(DuplicateCommandTag(tag: tag), rejected: promise, report: .fire, effects: &effects)
+                self.tearDown(
+                    DuplicateCommandTag(tag: tag),
+                    culprit: .rejected(promise),
+                    report: .fire,
+                    effects: &effects
+                )
                 return effects
             }
         }
@@ -501,14 +511,17 @@ struct ClientStateMachine<P> {
 
     /// Fails every promise of a write that has not completed yet.
     mutating func channelInactive() -> Effects {
-        self.failConnection(ChannelError.ioOnClosedChannel)
+        guard !self.hasFailed else { return Effects() }
+        let error = ChannelError.ioOnClosedChannel
+        return self.tearingDown(error, culprit: .none, bystanderError: error, report: .silent)
     }
 
     /// Fails the connection with `error`, e.g. a parse error, which the caller reports. Fails every
-    /// promise of a write that has not completed yet; nothing if the connection failed already.
+    /// promise of a write that has not completed yet with ``InvalidClientState``: `error` may carry the
+    /// server's bytes. Nothing if the connection failed already.
     mutating func failConnection(_ error: any Error) -> Effects {
         guard !self.hasFailed else { return Effects() }
-        return self.tearingDown(error, report: .silent)
+        return self.tearingDown(error, culprit: .none, report: .silent)
     }
 
     /// Whether the connection failed: input is dropped, nothing more is written, and the handler
@@ -518,41 +531,65 @@ struct ClientStateMachine<P> {
         return true
     }
 
-    private mutating func tearingDown(_ error: any Error, report: FaultReport) -> Effects {
+    private mutating func tearingDown(
+        _ error: any Error,
+        culprit: Culprit,
+        bystanderError: any Error = InvalidClientState(),
+        report: FaultReport
+    ) -> Effects {
         var effects = Effects()
-        self.tearDown(error, report: report, effects: &effects)
+        self.tearDown(error, culprit: culprit, bystanderError: bystanderError, report: report, effects: &effects)
         return effects
+    }
+
+    /// The promise a teardown fails with the fault's error itself, which may carry credentials, e.g. a
+    /// rejected `AUTHENTICATE` response, or the server's bytes, e.g. a parse error. Every other promise
+    /// fails with a payload-free error.
+    private enum Culprit {
+        /// The rejected part's, held by no one else.
+        case rejected(P?)
+        /// The literal's awaiting `+` when the server broke the protocol.
+        case pendingLiteral
+        /// None, e.g. for a parse error.
+        case none
     }
 
     /// Fails the connection with `error`, completing every promise still owned exactly once:
     ///
     /// - the chunks `effects` collected are dropped, not written: their promises fail. Each completes
     ///   its promise: a chunk that doesn't waits for `+`, which ends the drain before any rejection;
-    /// - `rejected`, the promise of the part that caused this, held by no one else;
+    /// - the rejected part's, if `culprit` is one;
     /// - the pending literal's context, and every queued part.
     ///
-    /// `effects` keeps its other completions (an absorbed `DONE` did succeed) and what it forwards.
+    /// The culprit's fails with `error`, every other one with `bystanderError`. `effects` keeps its other
+    /// completions (an absorbed `DONE` did succeed) and what it forwards.
     private mutating func tearDown(
         _ error: any Error,
-        rejected: P? = nil,
+        culprit: Culprit,
+        bystanderError: any Error = InvalidClientState(),
         report: FaultReport,
         effects: inout Effects
     ) {
         for chunk in effects.writes {
             assert(chunk.shouldSucceedPromise, "A chunk awaiting `+` ends the drain; nothing is torn down after it")
             guard let promise = chunk.promise else { continue }
-            effects.completions.append(.fail(promise, error))
+            effects.completions.append(.fail(promise, bystanderError))
         }
         effects.writes.removeAll()
-        if let rejected {
+        if case .rejected(let rejected?) = culprit {
             effects.completions.append(.fail(rejected, error))
         }
         let pendingLiteralPromise = self.state.pendingLiteralPromise
         if let pendingLiteralPromise {
-            effects.completions.append(.fail(pendingLiteralPromise, error))
+            let literalError: any Error
+            switch culprit {
+            case .pendingLiteral: literalError = error
+            case .rejected, .none: literalError = bystanderError
+            }
+            effects.completions.append(.fail(pendingLiteralPromise, literalError))
         }
         for case (_, let promise?) in self.queuedCommands {
-            effects.completions.append(.fail(promise, error))
+            effects.completions.append(.fail(promise, bystanderError))
         }
         // Replaced: `MarkedCircularBuffer` has no `removeAll`.
         self.queuedCommands = Self.makeQueue()
@@ -693,7 +730,7 @@ extension ClientStateMachine {
                     effects.completions.append(.succeed(promise))
                 }
             } catch {
-                self.tearDown(error, rejected: promise, report: .fire, effects: &effects)
+                self.tearDown(error, culprit: .rejected(promise), report: .fire, effects: &effects)
                 return
             }
         }

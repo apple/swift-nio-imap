@@ -29,8 +29,10 @@ import Musl
 //
 // One failure class: any fault fails the connection. A rejected write is a client bug (#858: a rejected
 // write is a client bug and fails the connection), a server protocol violation or parse error the
-// server's. Every pending promise fails at once with the fault, which is fired once; writes collected but
-// not yet emitted are dropped. Later input is dropped; later writes fail with `InvalidClientState`
+// server's. Every pending promise fails at once, which is fired once; writes collected but not yet
+// emitted are dropped. Only the rejected part, or the literal the server rejected, fails with the fault;
+// the others fail with `InvalidClientState`, so that the fault's payload — credentials, server bytes —
+// doesn't spread. Later input is dropped; later writes fail with `InvalidClientState`
 // without firing anything.
 //
 // Each test ends with `flush()` + `close()`: `EmbeddedChannel` does not fail pending promises on a bare
@@ -62,7 +64,7 @@ struct IMAPClientHandlerPromiseTests {
 
         session.read("+ ok\r\n", failingWith: InvalidCommandForState.self)
         session.expectWire([])
-        session.expectRejected(a1, part: .idleDone)
+        session.expectFailed(a1, with: InvalidClientState.self)
         session.expectRejected(done, part: .idleDone)
 
         session.read("A1 OK done\r\n")
@@ -148,7 +150,7 @@ struct IMAPClientHandlerPromiseTests {
         let a3 = session.write(.tagged(.init(tag: "A3", command: .noop)))
         session.expectCaught(InvalidCommandForState.self)
         session.expectRejected(done, part: .idleDone)
-        session.expectRejected(a3, part: .idleDone)
+        session.expectFailed(a3, with: InvalidClientState.self)
         session.expectWire([])
         session.finish([a1, done, a3])
     }
@@ -183,7 +185,7 @@ struct IMAPClientHandlerPromiseTests {
         session.read("A1 NO rejected\r\n", faultingWith: fault)
         session.expectForwarded([])
         session.expectFailed(a1, fault: fault)
-        session.expectFailed(a2, fault: fault)
+        session.expectFailed(a2, with: InvalidClientState.self)
         session.finish([a1, a2])
     }
 
@@ -200,7 +202,7 @@ struct IMAPClientHandlerPromiseTests {
         let fault = UnexpectedResponse.Kind.taggedWhileExpectingContinuationRequest
         session.read("A1 NO rejected\r\n", faultingWith: fault)
         session.expectFailed(a1, fault: fault)
-        session.expectFailed(a2, fault: fault)
+        session.expectFailed(a2, with: InvalidClientState.self)
 
         // After a fault, input is dropped unparsed: neither forwarded nor a second error.
         session.read("A0 OK done\r\n")
@@ -228,7 +230,7 @@ struct IMAPClientHandlerPromiseTests {
         session.read("A1 NO [OVERQUOTA] too big\r\n", faultingWith: fault)
         session.expectForwarded([])
         for queued in [bytes, end, finish] {
-            session.expectFailed(queued, fault: fault)
+            session.expectFailed(queued, with: InvalidClientState.self)
         }
         session.finish([start, begin, bytes, end, finish])
     }
@@ -308,8 +310,9 @@ struct IMAPClientHandlerPromiseTests {
         // IDLE can't be pipelined behind A0 and A1.
         session.read("+ ok\r\n", failingWith: InvalidCommandForState.self)
         session.expectWire([])
-        for failed in [a0, a1, a2] {
-            session.expectRejected(failed, part: idle)
+        session.expectRejected(a2, part: idle)
+        for failed in [a0, a1] {
+            session.expectFailed(failed, with: InvalidClientState.self)
         }
 
         session.read("A0 OK done\r\nA1 OK done\r\n")
@@ -354,7 +357,7 @@ struct IMAPClientHandlerPromiseTests {
         let done = session.write(.idleDone)
         session.expectCaught(InvalidCommandForState.self)
         session.expectRejected(done, part: .idleDone)
-        session.expectRejected(a2, part: .idleDone)
+        session.expectFailed(a2, with: InvalidClientState.self)
         session.expectWire([])
         session.finish([a1, a2, done])
     }
@@ -371,8 +374,9 @@ struct IMAPClientHandlerPromiseTests {
 
         session.read("+ ok\r\n", failingWith: InvalidCommandForState.self)
         session.expectWire([])
-        for failed in [a1, a2, a3] {
-            session.expectRejected(failed, part: idle)
+        session.expectRejected(a2, part: idle)
+        for failed in [a1, a3] {
+            session.expectFailed(failed, with: InvalidClientState.self)
         }
 
         session.read("A1 OK done\r\n")
@@ -412,10 +416,12 @@ struct IMAPClientHandlerPromiseTests {
         let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
         session.expectWire([Self.loginHead])
 
-        let parseError = session.read(")(\r\n", failingWith: IMAPDecoderError.self)
+        // The fired error carries the server's bytes; the writes' errors don't.
+        let parseError = session.read("* SECRET)(\r\n", failingWith: IMAPDecoderError.self)
+        #expect(Self.reveals(parseError, "SECRET"))
         for failed in [a1, a2] {
-            let error = session.expectFailed(failed, with: IMAPDecoderError.self)
-            #expect(error?.buffer == parseError?.buffer)
+            session.expectFailed(failed, with: InvalidClientState.self)
+            #expect(!Self.reveals(session.error(of: failed), "SECRET"))
         }
 
         let a3 = session.write(.tagged(.init(tag: "A3", command: .noop)))
@@ -444,6 +450,42 @@ struct IMAPClientHandlerPromiseTests {
         #expect(errors.errors.count == 1)
         #expect(errors.errors.first is InvalidCommandForState)
         session.finish([a1])
+    }
+
+    // MARK: No fan-out of a fault's payload
+
+    @Test("a rejected part's payload reaches its own write and the fired error only")
+    func rejectionPayloadStaysWithItsPart() {
+        let session = Session()
+        let errors = ErrorRecorder()
+        #expect(throws: Never.self) { try session.channel.pipeline.syncOperations.addHandler(errors) }
+        let secret: CommandStreamPart = .continuationResponse("SECRET")
+        let a1 = session.write(Self.login("A1"))
+        let rejected = session.write(secret)
+        let a2 = session.write(.tagged(.init(tag: "A2", command: .noop)))
+        session.expectWire([Self.loginHead])
+
+        // `+` drains LOGIN's tail, then the stray response: dropped, failing LOGIN's write with it.
+        session.read("+ ok\r\n")
+        #expect(errors.errors.count == 1)
+        #expect((errors.errors.first as? InvalidCommandForState)?.command == secret)
+        session.expectRejected(rejected, part: secret)
+        #expect(Self.reveals(session.error(of: rejected), "SECRET"))
+        for bystander in [a1, a2] {
+            session.expectFailed(bystander, with: InvalidClientState.self)
+            #expect(!Self.reveals(session.error(of: bystander), "SECRET"))
+        }
+        session.finish([a1, rejected, a2])
+    }
+
+    /// Whether any rendering of `value` shows `secret`, as text or as hex bytes.
+    private static func reveals(_ value: Any?, _ secret: String) -> Bool {
+        var dumped = ""
+        dump(value, to: &dumped)
+        let bytes = secret.utf8.map { String($0, radix: 16) }
+        let needles = [secret, bytes.joined(), bytes.joined(separator: " ")]
+        let renderings = [String(describing: value), String(reflecting: value), dumped]
+        return renderings.contains { rendering in needles.contains { rendering.contains($0) } }
     }
 
     // MARK: Closing on a fault
@@ -605,6 +647,12 @@ extension IMAPClientHandlerPromiseTests {
             let outcome = NIOLoopBoundBox<Result<Void, any Error>?>(nil, eventLoop: self.channel.eventLoop)
             future.whenComplete { outcome.value = $0 }
             return outcome.value
+        }
+
+        /// The error a write failed with, if it did.
+        func error(of future: EventLoopFuture<Void>) -> (any Error)? {
+            guard case .failure(let error) = self.outcome(of: future) else { return nil }
+            return error
         }
 
         func expectSucceeded(_ future: EventLoopFuture<Void>, sourceLocation: SourceLocation = #_sourceLocation) {

@@ -1229,12 +1229,16 @@ extension ClientStateMachineTests {
         _ = stateMachine.flush()
         _ = stateMachine.sendCommand(.tagged(.init(tag: "A4", command: .noop)), promise: queued)
 
-        // LOGIN's tail and NOOP are drained, then IDLE is rejected: none of it is written.
+        // LOGIN's tail and NOOP are drained, then IDLE is rejected: none of it is written. Only IDLE's
+        // promise gets the fault's error.
         let error = InvalidCommandForState(idlePart)
+        let bystander = InvalidClientState()
         #expect(
             stateMachine.receiveContinuationRequest(.data("ok"))
                 == Effects(
-                    completions: [.fail(login, error), .fail(noop, error), .fail(idle, error), .fail(queued, error)],
+                    completions: [
+                        .fail(login, bystander), .fail(noop, bystander), .fail(idle, error), .fail(queued, bystander),
+                    ],
                     forward: .continuationRequest,
                     fault: .init(error: error)
                 )
@@ -1255,17 +1259,18 @@ extension ClientStateMachineTests {
         _ = stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: queued)
 
         let error = DuplicateCommandTag(tag: "A2")
+        let bystander = InvalidClientState()
         #expect(
             stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: duplicate)
                 == Effects(
-                    completions: [.fail(duplicate, error), .fail(login, error), .fail(queued, error)],
+                    completions: [.fail(duplicate, error), .fail(login, bystander), .fail(queued, bystander)],
                     fault: .init(error: error, orphanedPromise: login)
                 )
         )
         Self.expectFailedConnection(&stateMachine)
     }
 
-    @Test("a server fault fails the pending literal and every queued part at once")
+    @Test("a server fault fails the pending literal, with the fault, and every queued part at once")
     func serverFaultFailsQueue() {
         var stateMachine = makeStateMachine()
         let login = 1
@@ -1280,14 +1285,14 @@ extension ClientStateMachineTests {
         #expect(
             stateMachine.receiveResponse(.tagged(.init(tag: "A9", state: Self.ok)))
                 == Effects(
-                    completions: [.fail(login, error), .fail(queued, error)],
+                    completions: [.fail(login, error), .fail(queued, InvalidClientState())],
                     fault: .init(error: error, orphanedPromise: login)
                 )
         )
         #expect(stateMachine.channelInactive().isEmpty)
     }
 
-    @Test("failConnection fails every pending promise, once, without a fault")
+    @Test("failConnection fails every pending promise, once, without a fault or its payload")
     func failConnectionFailsEverything() {
         var stateMachine = makeStateMachine()
         let login = 1
@@ -1301,7 +1306,7 @@ extension ClientStateMachineTests {
         let error = UnexpectedChunk()
         #expect(
             stateMachine.failConnection(error)
-                == Effects(completions: [.fail(login, error), .fail(queued, error)])
+                == Effects(completions: [.fail(login, InvalidClientState()), .fail(queued, InvalidClientState())])
         )
         #expect(stateMachine.failConnection(error).isEmpty)
         #expect(stateMachine.channelInactive().isEmpty)
