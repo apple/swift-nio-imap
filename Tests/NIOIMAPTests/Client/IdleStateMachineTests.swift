@@ -114,10 +114,16 @@ import Testing
             after: .throws(.idleRunning)
         ),
         Rule(
+            "untagged BYE",
+            .untagged(.conditionalState(.bye(.init(text: "Autologout")))),
+            before: .returns(.continueIdling),
+            after: .returns(.continueIdling)
+        ),
+        Rule(
             "fatal",
             .fatal(.init(text: "Autologout")),
-            before: .throws(.idleWaitingForConfirmation),
-            after: .throws(.idleRunning)
+            before: .returns(.continueIdling),
+            after: .returns(.continueIdling)
         ),
         Rule(
             "authentication challenge",

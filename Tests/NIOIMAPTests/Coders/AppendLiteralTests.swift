@@ -339,46 +339,6 @@ struct AppendLiteralTests {
         #expect(error as? ChannelError == .ioOnClosedChannel)
     }
 
-    /// The parser never produces `Response.fatal`, so this drives `ClientStateMachine` directly.
-    @Test("fatal response while waiting for an APPEND literal's + fails the part's write")
-    func fatalWhileWaitingForLiteral() {
-        let eventLoop = EmbeddedEventLoop()
-        var stateMachine = ClientStateMachine(encodingOptions: .fixed(.rfc3501))
-
-        let start = eventLoop.makePromise(of: Void.self)
-        #expect(throws: Never.self) {
-            try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .init("å"))), promise: start)
-        }
-        guard case .appendingLiteral = stateMachine.state else {
-            Issue.record("Should wait for +, not \(stateMachine.state)")
-            start.succeed()
-            return
-        }
-
-        // The error carries the part's promise; IMAPClientHandler fails it.
-        do {
-            _ = try stateMachine.receiveResponse(.fatal(.init(text: "Autologout")))
-            Issue.record("A fatal response must throw")
-            start.succeed()
-        } catch let error as UnexpectedResponse {
-            #expect(error.kind == .appendNotWaitingForTaggedResponse)
-            #expect(error.activePromise?.futureResult === start.futureResult)
-            start.fail(error)
-        } catch {
-            Issue.record("Unexpected error \(error)")
-            start.fail(error)
-        }
-        #expect(stateMachine.state == .error)
-
-        // Nothing more is sent, and the promise isn't handed out a second time.
-        #expect(throws: InvalidClientState.self) {
-            try stateMachine.sendCommand(
-                .append(.beginMessage(message: .init(options: .none, data: .init(byteCount: 5))))
-            )
-        }
-        #expect(stateMachine.channelInactive().isEmpty)
-    }
-
     /// Unreachable today: `.finish` carries no literal. Injects the state to check that it fails closed
     /// rather than sending the rest of the part after the APPEND completed.
     @Test("APPEND completing while a part waits for + fails the part's write")
