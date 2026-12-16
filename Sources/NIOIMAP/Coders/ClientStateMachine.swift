@@ -85,6 +85,17 @@ public struct DuplicateCommandTag: Error {
     }
 }
 
+/// A command part was written during a `STARTTLS` upgrade: after `STARTTLS` and before its response, or
+/// after the `OK` and before the TLS handshake completed.
+///
+/// The client must not send anything until the response has been seen and TLS negotiated (RFC 3501
+/// §6.2.1, RFC 2595 §3.1): until then it would go out in plaintext. ``IMAPClientHandler`` sends nothing and
+/// fails the write's promise with this error. It doesn't fire it into `errorCaught`: a command written from
+/// there, e.g. a `LOGOUT` for any error, would fail and be reported again, without bound.
+public struct CommandDuringStartTLS: Error, Hashable, Sendable {
+    public init() {}
+}
+
 public struct InvalidCommandForState: Error, Equatable {
     public var command: CommandStreamPart
 
@@ -248,9 +259,55 @@ struct ClientStateMachine {
         case error
     }
 
+    /// Where the connection is in a `STARTTLS` upgrade.
+    ///
+    /// ```
+    ///  .none ─STARTTLS written─▶ .written ─flush─▶ .awaitingResponse ─OK─▶ .awaitingHandshake ─handshake─▶ .none
+    ///                               │                 │       │                    │
+    ///                               │ tagged response │       │ plaintext after OK │ any input
+    ///                               ▼                 │       ▼                    │
+    ///                           .rejected ◀───────────┼── .rejected ◀──────────────┘
+    ///                       (connection closing)      └─NO / BAD─▶ .none
+    /// ```
+    /// Outside `.none` nothing may be written (RFC 3501 §6.2.1). In `.awaitingHandshake` nothing may be
+    /// read either: TLS delivers nothing before the handshake, so whatever arrives is plaintext. In
+    /// `.rejected` input is dropped and writes fail as on a closed channel, until the close takes effect.
+    enum StartTLSPhase: Equatable {
+        case none
+        /// `STARTTLS` was written with this tag, alone, but not flushed: the server can't have seen it, so
+        /// a response to it is forged.
+        case written(Command.Tag)
+        /// `STARTTLS` was flushed with this tag.
+        case awaitingResponse(Command.Tag)
+        /// The server accepted `STARTTLS`; TLS is being negotiated.
+        case awaitingHandshake
+        /// Plaintext arrived that could have outlived the upgrade; the connection is being closed.
+        case rejected
+    }
+
+    /// What a response is to a `STARTTLS` upgrade.
+    enum StartTLSResponseRole {
+        case unrelated
+        /// The tagged `OK` to the `STARTTLS` in flight: everything after it is TLS.
+        case acceptance
+        /// The tagged `NO` or `BAD` to the `STARTTLS` in flight: no upgrade.
+        case refusal
+        /// A tagged response to a `STARTTLS` not yet flushed.
+        case forged
+    }
+
+    /// Whether this IMAP session was upgraded to TLS.
+    enum Transport {
+        case plaintext
+        /// A `STARTTLS` upgrade completed.
+        case tls
+    }
+
     var encodingOptions: ClientEncodingOptions
 
     var state: State = .expectingNormalResponse
+    private(set) var startTLSPhase = StartTLSPhase.none
+    private var transport = Transport.plaintext
     private var activeCommandTags: Set<Command.Tag> = []
     // We mark where we should write up to at the next opportunity
     // using the `flush` method called from the channel handler.
@@ -292,16 +349,68 @@ struct ClientStateMachine {
         }
     }
 
+    /// What `response` is to a `STARTTLS` upgrade. Changes nothing; ``receiveResponse(_:)`` acts on it.
+    func startTLSRole(of response: Response) -> StartTLSResponseRole {
+        guard case .tagged(let tagged) = response else { return .unrelated }
+        switch self.startTLSPhase {
+        case .written(let tag) where tagged.tag == tag:
+            return .forged
+        case .awaitingResponse(let tag) where tagged.tag == tag:
+            guard case .ok = tagged.state else { return .refusal }
+            return .acceptance
+        default:
+            return .unrelated
+        }
+    }
+
+    /// Tells the state machine that the channel was flushed: a written `STARTTLS` is on its way.
+    mutating func flushed() {
+        guard case .written(let tag) = self.startTLSPhase else { return }
+        self.startTLSPhase = .awaitingResponse(tag)
+    }
+
+    /// Tells the state machine that a TLS handshake completed. Ends a `STARTTLS` upgrade, after which a
+    /// later `STARTTLS` is refused.
+    ///
+    /// Ignored outside the upgrade: the event may come from a TLS layer outside this IMAP session, e.g. TLS
+    /// to a proxy, which must not block a legitimate `STARTTLS`. So over implicit TLS `STARTTLS` isn't
+    /// refused here; if the server accepts it, the client waits for a second handshake: the connection
+    /// fails closed.
+    mutating func tlsHandshakeCompleted() {
+        guard self.startTLSPhase == .awaitingHandshake else { return }
+        self.transport = .tls
+        self.startTLSPhase = .none
+    }
+
+    /// Ends the upgrade for good: plaintext arrived that could have outlived it. Nothing is read or
+    /// written after this.
+    mutating func rejectStartTLS() {
+        self.startTLSPhase = .rejected
+    }
+
     /// Tells the state machine that some response has been received. Returns what to do for the
     /// command parts the response released, e.g. those queued behind a `DONE` for an IDLE the
     /// server rejected.
+    ///
+    /// Ends a `STARTTLS` in flight: on `OK` the client waits for the TLS handshake; `NO` or `BAD` completes
+    /// it without an upgrade. A response ``startTLSRole(of:)`` calls `.forged` must not reach this.
     mutating func receiveResponse(_ response: Response) throws -> [OutboundAction] {
+        let actions: [OutboundAction]
         do {
-            return try self._receiveResponse(response)
+            actions = try self._receiveResponse(response)
         } catch {
             self.state = .error
             throw error
         }
+        switch self.startTLSRole(of: response) {
+        case .acceptance:
+            self.startTLSPhase = .awaitingHandshake
+        case .refusal:
+            self.startTLSPhase = .none
+        case .unrelated, .forged:
+            break
+        }
+        return actions
     }
 
     mutating func _receiveResponse(_ response: Response) throws -> [OutboundAction] {
@@ -400,14 +509,29 @@ struct ClientStateMachine {
         _ command: CommandStreamPart,
         promise: EventLoopPromise<Void>? = nil
     ) throws -> OutboundAction? {
+        // Before `.error`, which the close after a rejection leads to: as on the server, quietly.
+        guard self.startTLSPhase != .rejected else { throw ChannelError.ioOnClosedChannel }
         guard
             self.state != .error
         else { throw InvalidClientState() }
+        // Until TLS is up, anything sent would go out in plaintext.
+        guard self.startTLSPhase == .none else { throw CommandDuringStartTLS() }
 
         // The server rejected the IDLE this DONE would end, so there's nothing to write.
         if self.state == .idleRejected, command == .idleDone {
             self.state = .expectingNormalResponse
             return .succeed(promise)
+        }
+
+        if command.isStartTLS {
+            // After an upgrade a server's `OK` would leave the client waiting for a second handshake.
+            // Alone, so that nothing goes out after it in plaintext, and its response is the next tagged
+            // one: no command in flight, none queued, e.g. behind a literal or a leftover `DONE`, or whose
+            // tag a forged response freed before it was sent. So it is sent right away. (Waiting for a
+            // continuation request implies a tag in flight.)
+            guard self.transport == .plaintext, self.activeCommandTags.isEmpty, self.queuedCommands.isEmpty else {
+                throw InvalidCommandForState(command)
+            }
         }
 
         if let tag = command.tag {
@@ -599,6 +723,10 @@ extension ClientStateMachine {
             try self.guardAgainstMultipleRunningCommands(command)
             self.state = .authenticating(Authentication())
             return .init(chunks: [context.nextChunk().chunk], nextContext: nil)
+        case .startTLS:
+            // No literal, so a single chunk. Nothing more goes out until the upgrade is over.
+            self.startTLSPhase = .written(command.tag)
+            return .init(chunks: [context.nextChunk().chunk], nextContext: nil)
         default:
             let chunk = context.nextChunk().chunk
 
@@ -730,7 +858,9 @@ extension ClientStateMachine {
     }
 
     private mutating func sendNextCommand() throws -> SendableChunks? {
-        guard !isWaitingForContinuationRequest else { return nil }
+        // Nothing follows `STARTTLS` in plaintext. `sendCommand` keeps the queue empty during the upgrade;
+        // this is the backstop for every path that dequeues: flush, continuation request, rejected IDLE.
+        guard !isWaitingForContinuationRequest, self.startTLSPhase == .none else { return nil }
 
         guard let (command, promise) = self.queuedCommands.popFirst() else {
             preconditionFailure("You can't send a non-existent command")
@@ -887,5 +1017,12 @@ extension ClientStateMachine {
             chunks: [self.handOutAppendChunk(chunk, nextStep, context: context, append: appendingStateMachine)],
             nextContext: nil
         )
+    }
+}
+
+extension CommandStreamPart {
+    fileprivate var isStartTLS: Bool {
+        guard case .tagged(let tagged) = self else { return false }
+        return tagged.command == .startTLS
     }
 }

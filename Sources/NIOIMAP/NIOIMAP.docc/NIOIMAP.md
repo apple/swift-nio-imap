@@ -56,3 +56,6 @@ The package is layered so you can work at whichever level suits your needs:
 - ``InvalidClientState``
 - ``InvalidCommandForState``
 - ``InvalidIdleState``
+- ``CommandDuringStartTLS``
+- ``UnexpectedInputAfterStartTLS``
+- ``ResponseDuringStartTLS``

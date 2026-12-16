@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 import NIO
+import NIOTLS
 @testable import NIOIMAP
 @testable import NIOIMAPCore
 import OrderedCollections
@@ -1585,6 +1586,726 @@ extension IMAPClientHandlerTests {
     }
 }
 
+// MARK: - STARTTLS
+
+extension IMAPClientHandlerTests {
+    private static let startTLSCommand = CommandStreamPart.tagged(.init(tag: "S1", command: .startTLS))
+    private static let startTLSOK = Response.tagged(.init(tag: "S1", state: .ok(.init(code: nil, text: "go"))))
+    private static let handshakeCompleted = TLSUserEvent.handshakeCompleted(negotiatedProtocol: nil)
+
+    /// Parts that may not be written during a `STARTTLS` upgrade: one of each kind.
+    private static let partsDuringStartTLS: [CommandStreamPart] = [
+        .tagged(.init(tag: "A1", command: .noop)),
+        .tagged(.init(tag: "S2", command: .startTLS)),
+        .append(.start(tag: "A1", appendingTo: .inbox)),
+        .continuationResponse("r1"),
+        .idleDone,
+    ]
+
+    private func startTLS(_ helper: inout Helper) {
+        helper.writeOutbound(.tagged(.init(tag: "S1", command: .startTLS)))
+        helper.expectOutboundString("S1 STARTTLS\r\n")
+    }
+
+    /// Stands in for the TLS handler finishing its handshake.
+    private func completeHandshake(_ helper: Helper) {
+        helper.channel.pipeline.fireUserInboundEventTriggered(Self.handshakeCompleted)
+    }
+
+    /// `STARTTLS`, `OK`, and the handshake.
+    private func upgrade(_ helper: inout Helper) {
+        self.startTLS(&helper)
+        helper.writeInbound("S1 OK go\r\n")
+        helper.expectInbound(Self.startTLSOK)
+        self.completeHandshake(helper)
+    }
+
+    /// Where a failed write is reported.
+    enum WriteFailureReport {
+        /// The promise, and `errorCaught`.
+        case promiseAndPipeline
+        /// The promise alone: an application writing from `errorCaught` would recurse.
+        case promiseOnly
+    }
+
+    /// Writes `part` and expects it to fail with `error` without anything being sent.
+    private func expectWriteFails<E: Error>(
+        _ part: CommandStreamPart,
+        with error: E.Type,
+        reported report: WriteFailureReport,
+        _ helper: inout Helper,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        let result = helper.writeOutbound(part, wait: false)
+        switch report {
+        case .promiseAndPipeline:
+            #expect(throws: error, sourceLocation: sourceLocation) { try helper.channel.throwIfErrorCaught() }
+        case .promiseOnly:
+            #expect(throws: Never.self, sourceLocation: sourceLocation) { try helper.channel.throwIfErrorCaught() }
+        }
+        guard case .failure(let failure) = helper.outcome(of: result) else {
+            Issue.record("Expected the write to fail", sourceLocation: sourceLocation)
+            return
+        }
+        #expect(failure is E, sourceLocation: sourceLocation)
+        helper.expectNoOutboundString(sourceLocation: sourceLocation)
+    }
+
+    /// Plaintext after the `STARTTLS` `OK`, before TLS. Each read but the last is accepted.
+    ///
+    /// A legitimate server sends nothing after the `OK` until TLS is up; an attacker on the path may append
+    /// responses, part of one, or a literal header that would swallow the first bytes of the TLS session.
+    static let plaintextAfterStartTLSOK: [[String]] = [
+        ["S1 OK go\r\n* CAPABILITY IMAP4rev1 LITERAL+\r\n* 1 EXISTS\r\n"],
+        ["S1 OK go\r\n* 99 EXI"],
+        ["S1 OK go\r\n* 1 FETCH (BODY[] {1000}\r\nabc"],
+        ["S1 OK go\n\n"],
+        ["S1 OK go\r* 1 EXISTS\r\n"],
+        ["S1 OK go\r", "\n* 1 EXISTS\r\n"],
+        ["S1 OK go\r", "* 1 EXISTS\r\n"],
+        ["S1 OK go\r", "\n\n"],
+        ["S1 OK go\r\n", "* 1 EXISTS\r\n"],
+    ]
+
+    /// Writes `reads`, expecting the last to be rejected as plaintext after the `STARTTLS` `OK`.
+    private func expectLastReadRejected(
+        _ reads: [String],
+        _ helper: inout Helper,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        for read in reads.dropLast() {
+            helper.writeInbound(read, sourceLocation: sourceLocation)
+        }
+        #expect(throws: UnexpectedInputAfterStartTLS.self, sourceLocation: sourceLocation) {
+            try helper.channel.writeInbound(helper.buffer(string: reads.last!))
+        }
+    }
+
+    /// The `OK` is not passed on: the upgrade is off, and the application must not add TLS to a
+    /// connection being closed.
+    @Test("plaintext after the STARTTLS OK closes the connection", arguments: plaintextAfterStartTLSOK)
+    func plaintextAfterStartTLSOKIsRejected(reads: [String]) {
+        var helper = Helper()
+        helper.connect()
+        self.startTLS(&helper)
+
+        self.expectLastReadRejected(reads, &helper)
+        // The `OK` alone in the first read was passed on before the plaintext arrived.
+        if reads.first == "S1 OK go\r\n" {
+            helper.expectInbound(Self.startTLSOK)
+        }
+        helper.expectNoInbound()
+        #expect(!helper.channel.isActive)
+    }
+
+    /// Mirrors the server: once rejected, the connection is closing and nothing more is read.
+    @Test("input after a rejection is dropped without another error", arguments: plaintextAfterStartTLSOK)
+    func inputAfterRejectionIsDropped(reads: [String]) throws {
+        var helper = Helper()
+        let close = CloseRecorder()
+        try helper.channel.pipeline.syncOperations.addHandler(close, position: .first)
+        self.startTLS(&helper)
+        self.expectLastReadRejected(reads, &helper)
+        _ = try? helper.channel.readInbound(as: Response.self)
+
+        helper.writeInbound("* 2 EXISTS\r\n")
+        self.completeHandshake(helper)
+        helper.writeInbound("* 3 EXISTS\r\n")
+        helper.expectNoInbound()
+        #expect(close.closes == 1)
+    }
+
+    /// The `LF` of the plaintext `CRLF` was read in plaintext: a leading `LF` in the TLS session is garbage,
+    /// as on a fresh connection, not the rest of that `CRLF`.
+    @Test("the first read after a STARTTLS OK ending in CR is not parsed as a split CRLF")
+    func parserForgetsBareCRAfterStartTLS() {
+        var helper = Helper()
+        self.startTLS(&helper)
+        helper.writeInbound("S1 OK go\r")
+        helper.writeInbound("\n")
+        helper.expectInbound(Self.startTLSOK)
+        self.completeHandshake(helper)
+
+        // Stands in for the first bytes read through the TLS layer.
+        #expect(throws: IMAPDecoderError.self) {
+            try helper.channel.writeInbound(helper.buffer(string: "\n* 2 EXISTS\r\n"))
+        }
+        helper.expectNoInbound()
+    }
+
+    /// A tagged response parses mid-FETCH. Accepted, it would leave the parser inside that FETCH in the TLS
+    /// session, so the real server's next `* 2 FETCH` would fail and the application's FETCH never end.
+    static let startTLSOKInsideFetch: [[String]] = [
+        [#"* 1 FETCH (FLAGS (\Seen) S1 OK go"# + "\r\n"],
+        [#"* 1 FETCH (FLAGS (\Seen) "#, "S1 OK go\r\n"],
+        [#"* 1 FETCH (FLAGS (\Seen) S1 OK go"# + "\r"],
+    ]
+
+    @Test("a STARTTLS OK inside an unfinished FETCH closes the connection", arguments: startTLSOKInsideFetch)
+    func startTLSOKInsideFetchIsRejected(reads: [String]) throws {
+        var helper = Helper()
+        helper.connect()
+        self.startTLS(&helper)
+
+        self.expectLastReadRejected(reads, &helper)
+        var received: [Response] = []
+        while let response = try helper.channel.readInbound(as: Response.self) {
+            received.append(response)
+        }
+        #expect(!received.contains(Self.startTLSOK))
+        #expect(!helper.channel.isActive)
+    }
+
+    @Test("a TLS handshake before the STARTTLS OK does not end the wait")
+    func handshakeBeforeStartTLSResponse() {
+        var helper = Helper()
+        self.startTLS(&helper)
+        self.completeHandshake(helper)
+
+        helper.writeInbound("S1 OK go\r\n")
+        helper.expectInbound(Self.startTLSOK)
+        self.expectWriteFails(
+            .tagged(.init(tag: "A1", command: .noop)),
+            with: CommandDuringStartTLS.self,
+            reported: .promiseOnly,
+            &helper
+        )
+        #expect(throws: UnexpectedInputAfterStartTLS.self) {
+            try helper.channel.writeInbound(helper.buffer(string: "* 1 EXISTS\r\n"))
+        }
+    }
+
+    @Test("capabilities learned before STARTTLS are forgotten")
+    func capabilitiesAreForgottenAfterStartTLS() {
+        var helper = Helper()
+        defer { helper.check() }
+
+        helper.writeInbound("* CAPABILITY IMAP4rev1 LITERAL+\r\n")
+        helper.expectInbound(.untagged(.capabilityData([.imap4rev1, .literalPlus])))
+        self.upgrade(&helper)
+
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .login(username: "å", password: "ß"))), wait: false)
+        helper.expectOutboundString("A1 LOGIN {2}\r\n")
+    }
+
+    @Test("capabilities in the plaintext STARTTLS OK are not applied")
+    func capabilityCodeOfStartTLSOKIsIgnored() {
+        var helper = Helper()
+        defer { helper.check() }
+        self.startTLS(&helper)
+
+        helper.writeInbound("S1 OK [CAPABILITY IMAP4rev1 LITERAL+] go\r\n")
+        _ = try? helper.channel.readInbound(as: Response.self)
+        self.completeHandshake(helper)
+
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .login(username: "å", password: "ß"))), wait: false)
+        helper.expectOutboundString("A1 LOGIN {2}\r\n")
+    }
+
+    @Test("a rejected STARTTLS keeps parsing and capabilities")
+    func rejectedStartTLSChangesNothing() {
+        var helper = Helper()
+        defer { helper.check() }
+
+        helper.writeInbound("* CAPABILITY IMAP4rev1 LITERAL+\r\n")
+        helper.expectInbound(.untagged(.capabilityData([.imap4rev1, .literalPlus])))
+        self.startTLS(&helper)
+        helper.writeInbound("S1 NO nope\r\n* 1 EXISTS\r\n")
+        helper.expectInbound(.tagged(.init(tag: "S1", state: .no(.init(code: nil, text: "nope")))))
+        helper.expectInbound(.untagged(.mailboxData(.exists(1))))
+
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .login(username: "å", password: "ß"))), wait: false)
+        helper.expectOutboundString("A1 LOGIN {2+}\r\nå {2+}\r\nß\r\n")
+    }
+
+    @Test("a rejected STARTTLS does not wait for a handshake", arguments: ["NO", "BAD"])
+    func rejectedStartTLSNeedsNoHandshake(state: String) {
+        var helper = Helper()
+        defer { helper.check() }
+        self.startTLS(&helper)
+        helper.writeInbound("S1 \(state) nope\r\n")
+        _ = try? helper.channel.readInbound(as: Response.self)
+
+        helper.writeInbound("* 1 EXISTS\r\n")
+        helper.expectInbound(.untagged(.mailboxData(.exists(1))))
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)))
+        helper.expectOutboundString("A1 NOOP\r\n")
+    }
+
+    @Test("an OK for another tag is not a TLS upgrade")
+    func otherTagIsNotAnUpgrade() {
+        var helper = Helper()
+        defer { helper.check() }
+        helper.writeOutbound(.tagged(.init(tag: "N1", command: .noop)))
+        helper.expectOutboundString("N1 NOOP\r\n")
+        helper.writeInbound("N1 OK done\r\n* 1 EXISTS\r\n")
+        helper.expectInbound(.tagged(.init(tag: "N1", state: .ok(.init(code: nil, text: "done")))))
+        helper.expectInbound(.untagged(.mailboxData(.exists(1))))
+    }
+
+    @Test("fixed encoding options survive STARTTLS")
+    func fixedOptionsSurviveStartTLS() {
+        var helper = Helper()
+        defer { helper.check() }
+        helper.writeOutbound(
+            .setEncodingOptions(
+                .fixed(CommandEncodingOptions(useSynchronizingLiteral: false, useNonSynchronizingLiteralPlus: true))
+            )
+        )
+        self.upgrade(&helper)
+
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .login(username: "å", password: "ß"))), wait: false)
+        helper.expectOutboundString("A1 LOGIN {2+}\r\nå {2+}\r\nß\r\n")
+    }
+
+    // MARK: Writes
+
+    @Test("nothing is written after STARTTLS before its response", arguments: partsDuringStartTLS)
+    func writeBeforeStartTLSResponseFails(part: CommandStreamPart) {
+        var helper = Helper()
+        defer { helper.check() }
+        self.startTLS(&helper)
+
+        self.expectWriteFails(part, with: CommandDuringStartTLS.self, reported: .promiseOnly, &helper)
+    }
+
+    @Test("nothing is written after the STARTTLS OK before the handshake", arguments: partsDuringStartTLS)
+    func writeBeforeHandshakeFails(part: CommandStreamPart) {
+        var helper = Helper()
+        defer { helper.check() }
+        self.startTLS(&helper)
+        helper.writeInbound("S1 OK go\r\n")
+        helper.expectInbound(Self.startTLSOK)
+
+        self.expectWriteFails(part, with: CommandDuringStartTLS.self, reported: .promiseOnly, &helper)
+    }
+
+    @Test("writes and reads go through once the handshake completes")
+    func handshakeEndsTheUpgrade() {
+        var helper = Helper()
+        defer { helper.check() }
+        self.upgrade(&helper)
+
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)))
+        helper.expectOutboundString("A1 NOOP\r\n")
+        helper.writeInbound("* 1 EXISTS\r\nA1 OK done\r\n")
+        helper.expectInbound(.untagged(.mailboxData(.exists(1))))
+        helper.expectInbound(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "done")))))
+    }
+
+    @Test("STARTTLS behind a command in flight fails")
+    func startTLSBehindCommandInFlightFails() {
+        var helper = Helper()
+        defer { helper.check() }
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)))
+        helper.expectOutboundString("A1 NOOP\r\n")
+
+        self.expectWriteFails(
+            .tagged(.init(tag: "S1", command: .startTLS)),
+            with: InvalidCommandForState.self,
+            reported: .promiseAndPipeline,
+            &helper
+        )
+
+        // Not in flight, so its tag is free and nothing waits for a handshake.
+        helper.writeInbound("A1 OK done\r\n")
+        helper.expectInbound(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "done")))))
+        self.startTLS(&helper)
+    }
+
+    @Test("STARTTLS queued behind a command awaiting a continuation request fails")
+    func startTLSBehindQueuedCommandFails() {
+        var helper = Helper()
+        defer { helper.check() }
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .login(username: "å", password: "ß"))), wait: false)
+        helper.expectOutboundString("A1 LOGIN {2}\r\n")
+
+        self.expectWriteFails(
+            .tagged(.init(tag: "S1", command: .startTLS)),
+            with: InvalidCommandForState.self,
+            reported: .promiseAndPipeline,
+            &helper
+        )
+    }
+
+    /// A forged tagged response frees the tag of a command still queued; queued behind it, `STARTTLS` would
+    /// go out later, with commands written after it at risk of following it in plaintext.
+    @Test("STARTTLS queued behind a command whose tag a forged response freed fails")
+    func startTLSBehindForgedFreedCommandFails() {
+        var helper = Helper()
+        defer { helper.check() }
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .login(username: "å", password: "ß"))), wait: false)
+        helper.writeOutbound(.tagged(.init(tag: "A2", command: .noop)), wait: false)
+        // Written but not flushed: stays queued past the mark.
+        helper.channel.write(IMAPClientHandler.Message.part(.tagged(.init(tag: "A3", command: .noop))), promise: nil)
+        helper.writeInbound("+ OK\r\n+ OK\r\n")
+        // The attacker answers A3 before it is sent.
+        helper.writeInbound("A1 OK a\r\nA2 OK b\r\nA3 OK c\r\n")
+        _ = helper.drainInbound()
+
+        self.expectStartTLSRefusedAndNeverSent(&helper)
+    }
+
+    /// A `DONE` written twice outlives the IDLE the server rejected, with no tag in flight.
+    @Test("STARTTLS queued behind a leftover DONE fails")
+    func startTLSBehindLeftoverDoneFails() {
+        var helper = Helper()
+        defer { helper.check() }
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .idleStart)))
+        helper.writeOutbound(.idleDone, wait: false)
+        helper.channel.write(IMAPClientHandler.Message.part(.idleDone), promise: nil)
+        helper.writeInbound("A1 NO no\r\n")
+        _ = helper.drainInbound()
+        _ = try? helper.channel.throwIfErrorCaught()
+
+        self.expectStartTLSRefusedAndNeverSent(&helper)
+    }
+
+    /// `STARTTLS`, unflushed, is refused itself, not queued, and never reaches the wire, even once a later
+    /// command is written and flushed.
+    private func expectStartTLSRefusedAndNeverSent(
+        _ helper: inout Helper,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        let startTLSCommand = CommandStreamPart.tagged(.init(tag: "S1", command: .startTLS))
+        let startTLS = helper.channel.write(IMAPClientHandler.Message.part(startTLSCommand))
+        _ = try? helper.channel.throwIfErrorCaught()
+        guard case .failure(let failure) = helper.outcome(of: startTLS) else {
+            Issue.record("Expected STARTTLS to fail", sourceLocation: sourceLocation)
+            return
+        }
+        // Not a command queued ahead of it failing in its place.
+        #expect((failure as? InvalidCommandForState)?.command == startTLSCommand, sourceLocation: sourceLocation)
+
+        helper.channel.writeAndFlush(
+            IMAPClientHandler.Message.part(.tagged(.init(tag: "A4", command: .login(username: "u", password: "p")))),
+            promise: nil
+        )
+        _ = try? helper.channel.throwIfErrorCaught()
+        var wire = ""
+        while let buffer = try? helper.channel.readOutbound(as: ByteBuffer.self) {
+            wire += String(buffer: buffer)
+        }
+        #expect(!wire.contains("STARTTLS"), "\(wire)", sourceLocation: sourceLocation)
+    }
+
+    /// Sent, a hostile server's `OK` would leave the client waiting for a second handshake.
+    @Test("STARTTLS once TLS is up fails")
+    func startTLSOverTLSFails() {
+        var helper = Helper()
+        defer { helper.check() }
+        self.upgrade(&helper)
+
+        self.expectWriteFails(
+            .tagged(.init(tag: "S2", command: .startTLS)),
+            with: InvalidCommandForState.self,
+            reported: .promiseAndPipeline,
+            &helper
+        )
+        // Its tag isn't in flight.
+        helper.writeOutbound(.tagged(.init(tag: "S2", command: .noop)))
+        helper.expectOutboundString("S2 NOOP\r\n")
+    }
+
+    /// E.g. from TLS to a proxy, outside this IMAP session: only a completed `STARTTLS` marks it as TLS.
+    @Test("a handshake event outside STARTTLS does not block a later STARTTLS")
+    func handshakeOutsideStartTLSDoesNotBlockStartTLS() {
+        var helper = Helper()
+        defer { helper.check() }
+        self.completeHandshake(helper)
+
+        self.upgrade(&helper)
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)))
+        helper.expectOutboundString("A1 NOOP\r\n")
+    }
+
+    /// The close may not have taken effect, e.g. behind a TLS handler; nothing more goes out.
+    @Test("a write after a STARTTLS rejection fails as on a closed channel, without errorCaught")
+    func writeAfterRejectionFails() throws {
+        var helper = Helper()
+        let close = CloseRecorder()
+        try helper.channel.pipeline.syncOperations.addHandler(close, position: .first)
+        self.startTLS(&helper)
+        self.expectLastReadRejected(["S1 OK go\r\n* 1 EXISTS\r\n"], &helper)
+        #expect(close.closes == 1)
+
+        let result = helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)), wait: false)
+        #expect(throws: Never.self) { try helper.channel.throwIfErrorCaught() }
+        guard case .failure(let failure) = helper.outcome(of: result) else {
+            Issue.record("Expected the write to fail")
+            return
+        }
+        #expect(failure as? ChannelError == .ioOnClosedChannel)
+        helper.expectNoOutboundString()
+    }
+
+    /// Once the close took effect, too: the state machine is in `.error` then.
+    @Test("a write after a STARTTLS rejection and the close fails quietly")
+    func writeAfterRejectionAndCloseFails() throws {
+        var helper = Helper()
+        helper.connect()
+        self.startTLS(&helper)
+        self.expectLastReadRejected(["S1 OK go\r\n* 1 EXISTS\r\n"], &helper)
+        #expect(!helper.channel.isActive)
+
+        let result = helper.channel.write(
+            IMAPClientHandler.Message.part(.tagged(.init(tag: "A1", command: .noop)))
+        )
+        #expect(throws: Never.self) { try helper.channel.throwIfErrorCaught() }
+        guard case .failure(let failure) = helper.outcome(of: result) else {
+            Issue.record("Expected the write to fail")
+            return
+        }
+        #expect(failure as? ChannelError == .ioOnClosedChannel)
+    }
+
+    /// Stands in for `NIOSSLError.handshakeFailed`, which `NIOSSLHandler` fires into `errorCaught` before it
+    /// closes.
+    struct HandshakeFailed: Error {}
+
+    /// Reported from `errorCaught`, the failed `LOGOUT` would be reported again, without bound.
+    @Test("an application writing LOGOUT on an error during the TLS handshake does not recurse")
+    func logoutOnHandshakeFailureDoesNotRecurse() throws {
+        var helper = Helper()
+        let application = LogoutOnError()
+        try helper.channel.pipeline.syncOperations.addHandler(application)
+        self.startTLS(&helper)
+        helper.writeInbound("S1 OK go\r\n")
+        helper.expectInbound(Self.startTLSOK)
+
+        helper.channel.pipeline.fireErrorCaught(HandshakeFailed())
+        #expect(application.deepestNesting == 1)
+        #expect(application.errors.count == 1)
+        #expect(application.errors.first is HandshakeFailed)
+        helper.expectNoOutboundString()
+    }
+
+    @Test("an application writing LOGOUT on an error is not called for a write during STARTTLS")
+    func logoutOnWriteDuringStartTLSDoesNotRecurse() throws {
+        var helper = Helper()
+        let application = LogoutOnError()
+        try helper.channel.pipeline.syncOperations.addHandler(application)
+        self.startTLS(&helper)
+
+        let result = helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)), wait: false)
+        guard case .failure(let failure) = helper.outcome(of: result) else {
+            Issue.record("Expected the write to fail")
+            return
+        }
+        #expect(failure is CommandDuringStartTLS)
+        #expect(application.deepestNesting == 0)
+        helper.expectNoOutboundString()
+    }
+
+    @Test("an application writing LOGOUT on a STARTTLS rejection does not recurse")
+    func logoutOnRejectionDoesNotRecurse() throws {
+        var helper = Helper()
+        let application = LogoutOnError()
+        try helper.channel.pipeline.syncOperations.addHandler(application)
+        try helper.channel.pipeline.syncOperations.addHandler(CloseRecorder(), position: .first)
+        self.startTLS(&helper)
+
+        helper.writeInbound("S1 OK go\r\n* 1 EXISTS\r\n")
+        #expect(application.deepestNesting == 1)
+        #expect(application.errors.count == 1)
+        #expect(application.errors.first is UnexpectedInputAfterStartTLS)
+        helper.expectNoOutboundString()
+    }
+
+    /// Until flushed the server can't have seen `STARTTLS`: a response to it is forged. Passed on, the
+    /// application would add TLS, and the flush would send `STARTTLS` after the forged `OK`.
+    @Test("a response to an unflushed STARTTLS closes the connection", arguments: ["OK go", "NO nope", "BAD what"])
+    func responseToUnflushedStartTLSIsRejected(response: String) {
+        let helper = Helper()
+        helper.connect()
+        helper.channel.write(IMAPClientHandler.Message.part(Self.startTLSCommand), promise: nil)
+
+        #expect(throws: UnexpectedInputAfterStartTLS.self) {
+            try helper.channel.writeInbound(helper.buffer(string: "S1 \(response)\r\n"))
+        }
+        helper.expectNoInbound()
+        #expect(!helper.channel.isActive)
+        helper.channel.flush()
+        helper.expectNoOutboundString()
+    }
+
+    @Test("a STARTTLS written and flushed separately is answered")
+    func startTLSFlushedLaterIsAnswered() {
+        var helper = Helper()
+        defer { helper.check() }
+        helper.channel.write(IMAPClientHandler.Message.part(Self.startTLSCommand), promise: nil)
+        helper.channel.flush()
+        helper.expectOutboundString("S1 STARTTLS\r\n")
+
+        helper.writeInbound("S1 OK go\r\n")
+        helper.expectInbound(Self.startTLSOK)
+    }
+
+    // MARK: Reads before the handshake
+
+    /// As while a bare `CR` holds the `OK` back: an empty read carries no plaintext.
+    @Test("an empty read before the handshake is ignored")
+    func emptyReadBeforeHandshakeIsIgnored() {
+        var helper = Helper()
+        helper.connect()
+        defer { helper.check() }
+        self.startTLS(&helper)
+        helper.writeInbound("S1 OK go\r\n")
+        helper.expectInbound(Self.startTLSOK)
+
+        helper.writeInbound(ByteBuffer())
+        #expect(helper.channel.isActive)
+        self.completeHandshake(helper)
+        helper.writeInbound("* 1 EXISTS\r\n")
+        helper.expectInbound(.untagged(.mailboxData(.exists(1))))
+    }
+
+    @Test("input after the STARTTLS OK before the handshake closes the connection")
+    func readBeforeHandshakeIsRejected() {
+        var helper = Helper()
+        helper.connect()
+        self.startTLS(&helper)
+        helper.writeInbound("S1 OK go\r\n")
+        helper.expectInbound(Self.startTLSOK)
+
+        #expect(throws: UnexpectedInputAfterStartTLS.self) {
+            try helper.channel.writeInbound(ByteBuffer("* 1 EXISTS\r\n"))
+        }
+        helper.expectNoInbound()
+        #expect(!helper.channel.isActive)
+    }
+
+    @Test("a handshake outside STARTTLS changes nothing and is passed on")
+    func unrelatedHandshakeIsForwarded() throws {
+        var helper = Helper()
+        defer { helper.check() }
+        let events = EventRecorder()
+        try helper.channel.pipeline.syncOperations.addHandler(events)
+
+        self.completeHandshake(helper)
+        #expect(events.handshakes == 1)
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)))
+        helper.expectOutboundString("A1 NOOP\r\n")
+    }
+
+    @Test("an application that completes TLS while handling the STARTTLS OK reads through it")
+    func tlsCompletedWhileHandlingOK() throws {
+        var helper = Helper()
+        defer { helper.check() }
+        try helper.channel.pipeline.syncOperations.addHandler(InstantTLS())
+        self.startTLS(&helper)
+
+        helper.writeInbound("S1 OK go\r\n")
+        helper.expectInbound(Self.startTLSOK)
+        helper.expectInbound(.untagged(.mailboxData(.exists(2))))
+        helper.expectNoInbound()
+    }
+
+    // MARK: Bare CR
+
+    @Test("the LF after a STARTTLS OK ending in CR is read in plaintext")
+    func lineFeedAfterBareCRIsReadBeforeTLS() {
+        var helper = Helper()
+        defer { helper.check() }
+        self.startTLS(&helper)
+
+        helper.writeInbound("S1 OK go\r")
+        helper.expectNoInbound()
+        // Still waiting for the response: TLS must not start yet.
+        self.expectWriteFails(
+            .tagged(.init(tag: "A1", command: .noop)),
+            with: CommandDuringStartTLS.self,
+            reported: .promiseOnly,
+            &helper
+        )
+        helper.writeInbound(ByteBuffer())
+        helper.expectNoInbound()
+
+        helper.writeInbound("\n")
+        helper.expectInbound(Self.startTLSOK)
+        helper.expectNoInbound()
+        self.completeHandshake(helper)
+        helper.writeInbound("* 2 EXISTS\r\n")
+        helper.expectInbound(.untagged(.mailboxData(.exists(2))))
+    }
+
+    @Test("a STARTTLS NO ending in CR is not held back")
+    func rejectionEndingInBareCRIsNotHeld() {
+        var helper = Helper()
+        defer { helper.check() }
+        self.startTLS(&helper)
+
+        helper.writeInbound("S1 NO nope\r")
+        helper.expectInbound(.tagged(.init(tag: "S1", state: .no(.init(code: nil, text: "nope")))))
+        helper.writeInbound("\n* 1 EXISTS\r\n")
+        helper.expectInbound(.untagged(.mailboxData(.exists(1))))
+    }
+}
+
+/// Counts closes, and swallows them: stands in for a close that hasn't taken effect yet.
+private final class CloseRecorder: ChannelOutboundHandler {
+    typealias OutboundIn = Any
+
+    private(set) var closes = 0
+
+    func close(context: ChannelHandlerContext, mode: CloseMode, promise: EventLoopPromise<Void>?) {
+        self.closes += 1
+        promise?.succeed()
+    }
+}
+
+/// On any error, writes `LOGOUT` and closes, as clients commonly do. Records how deeply `errorCaught` nests.
+private final class LogoutOnError: ChannelInboundHandler {
+    typealias InboundIn = Response
+
+    /// How deeply `errorCaught` may nest before it stops writing: a recursion fails the test rather than
+    /// overflowing the stack.
+    static let maximumNesting = 3
+
+    private(set) var errors: [any Error] = []
+    private var nesting = 0
+    private(set) var deepestNesting = 0
+
+    func errorCaught(context: ChannelHandlerContext, error: any Error) {
+        self.errors.append(error)
+        self.nesting += 1
+        defer { self.nesting -= 1 }
+        self.deepestNesting = max(self.deepestNesting, self.nesting)
+        guard self.nesting <= Self.maximumNesting else { return }
+        let logout = IMAPClientHandler.Message.part(.tagged(.init(tag: "L1", command: .logout)))
+        context.writeAndFlush(NIOAny(logout), promise: nil)
+        context.close(promise: nil)
+    }
+}
+
+/// Counts the TLS handshakes that reach the end of the pipeline.
+private final class EventRecorder: ChannelInboundHandler {
+    typealias InboundIn = Response
+
+    private(set) var handshakes = 0
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if case .handshakeCompleted = event as? TLSUserEvent {
+            self.handshakes += 1
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+}
+
+/// On the `STARTTLS` `OK`, before returning: completes a stand-in TLS handshake and reads `* 2 EXISTS`
+/// through it. The most an application can do before the client handler resumes parsing.
+private final class InstantTLS: ChannelInboundHandler {
+    typealias InboundIn = Response
+    typealias InboundOut = Response
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        context.fireChannelRead(data)
+        guard case .tagged(let tagged) = self.unwrapInboundIn(data), tagged.tag == "S1" else { return }
+        context.pipeline.fireUserInboundEventTriggered(TLSUserEvent.handshakeCompleted(negotiatedProtocol: nil))
+        context.pipeline.fireChannelRead(ByteBuffer("* 2 EXISTS\r\n"))
+    }
+}
+
 extension IMAPClientHandlerTests {
     struct Helper {
         var channel: EmbeddedChannel
@@ -1611,6 +2332,15 @@ extension IMAPClientHandlerTests {
 // MARK: - Helper methods
 
 extension IMAPClientHandlerTests.Helper {
+    /// Reads and returns every inbound response.
+    func drainInbound() -> [Response] {
+        var responses: [Response] = []
+        while let response = try? self.channel.readInbound(as: Response.self) {
+            responses.append(response)
+        }
+        return responses
+    }
+
     func expectInbound(_ response: Response, sourceLocation: SourceLocation = #_sourceLocation) {
         var maybeRead: Response?
         #expect(throws: Never.self, sourceLocation: sourceLocation) {
@@ -1621,6 +2351,21 @@ extension IMAPClientHandlerTests.Helper {
             return
         }
         #expect(response == read, sourceLocation: sourceLocation)
+    }
+
+    /// Makes the channel active, so that `isActive` shows whether the handler closed it.
+    func connect() {
+        #expect(throws: Never.self) {
+            try self.channel.connect(to: SocketAddress(ipAddress: "127.0.0.1", port: 1)).wait()
+        }
+    }
+
+    func expectNoInbound(sourceLocation: SourceLocation = #_sourceLocation) {
+        var read: Response?
+        #expect(throws: Never.self, sourceLocation: sourceLocation) {
+            read = try self.channel.readInbound()
+        }
+        #expect(read == nil, "unexpected inbound \(String(describing: read))", sourceLocation: sourceLocation)
     }
 
     func expectOutboundBuffer(_ buffer: ByteBuffer, sourceLocation: SourceLocation = #_sourceLocation) {

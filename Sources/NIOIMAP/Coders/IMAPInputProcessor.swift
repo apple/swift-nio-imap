@@ -47,6 +47,10 @@ internal protocol IMAPMessageDecoder {
 internal final class IMAPInputProcessor<Decoder: IMAPMessageDecoder> {
     private var decoder: Decoder
 
+    /// The decoder as created, before any input: what ``discardBufferedInput()`` restores. A value type
+    /// for the real decoders, so a copy.
+    private let initialDecoder: Decoder
+
     /// The bytes received and not yet parsed.
     private var input = IMAPInputBuffer()
 
@@ -79,6 +83,7 @@ internal final class IMAPInputProcessor<Decoder: IMAPMessageDecoder> {
     ///     happens to be large.
     internal init(_ decoder: Decoder, maximumBufferSize: Int? = nil) {
         self.decoder = decoder
+        self.initialDecoder = decoder
         self.maximumBufferSize = maximumBufferSize
     }
 
@@ -116,6 +121,17 @@ internal final class IMAPInputProcessor<Decoder: IMAPMessageDecoder> {
         }
     }
 
+    /// Drops the bytes waiting to be parsed, and the decoder's state about them.
+    ///
+    /// For input that must never be parsed, such as plaintext after a `STARTTLS` `OK`. The decoder starts
+    /// afresh: state kept about the dropped bytes, e.g. the command framing's offset into them or a literal
+    /// it is inside, would be applied to the next bytes. Called from `messageReceiver`, it also ends the
+    /// current `process(buffer:_:)`.
+    internal func discardBufferedInput() {
+        self.input.removeAll()
+        self.decoder = self.initialDecoder
+    }
+
     /// The next message, or `nil` if more bytes are needed or a re-entrant call has already failed.
     private func decodeNext() throws -> Decoder.InboundOut? {
         guard self.failure == nil else { return nil }
@@ -131,6 +147,27 @@ internal final class IMAPInputProcessor<Decoder: IMAPMessageDecoder> {
         self.failure = error
         self.input.removeAll()
         return error
+    }
+}
+
+extension IMAPInputProcessor where Decoder == ResponseDecoder {
+    /// Whether the last response ended in a `CR`. For use with nothing buffered after it.
+    ///
+    /// The `LF` that completes a `CRLF` may still be on its way, e.g. `S1 OK go\r` | `\n`.
+    internal var endsInBareCR: Bool {
+        // The caller rejects buffered bytes first; with any, the `LF` either came or never will.
+        assert(self.input.isEmpty, "bytes buffered after the response")
+        return self.decoder.parser.lastResponseEndedInCR
+    }
+
+    /// Records that the caller read the `LF` after a bare `CR` itself. See ``endsInBareCR``.
+    internal func lineFeedConsumedByCaller() {
+        self.decoder.parser.lineFeedConsumedByCaller()
+    }
+
+    /// Whether the parser is between responses, not inside a `FETCH`. See `ResponseParser.isBetweenResponses`.
+    internal var isBetweenResponses: Bool {
+        self.decoder.parser.isBetweenResponses
     }
 }
 
