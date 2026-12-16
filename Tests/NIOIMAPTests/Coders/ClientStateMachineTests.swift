@@ -614,6 +614,46 @@ extension ClientStateMachineTests {
         }
     }
 
+    @Test("authentication workflow untagged while waiting for challenge response")
+    func authenticationWorkflowUntaggedWhileWaitingForChallengeResponse() {
+        var stateMachine = makeStateMachine()
+        // set up the state machine to authenticate
+        #expect(throws: Never.self) {
+            try stateMachine.sendCommand(
+                .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
+            )
+        }
+
+        // The server sends a challenge, then an untagged response before the client's continuation.
+        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("c1")) }
+        #expect(throws: Never.self) {
+            try stateMachine.receiveResponse(.untagged(.capabilityData([.imap4rev1])))
+        }
+
+        // The challenge response and final tagged OK must still work.
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
+        #expect(throws: Never.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK")))))
+        }
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) }
+    }
+
+    @Test("authentication workflow unexpected tagged response while waiting for challenge response")
+    func authenticationWorkflowUnexpectedTaggedWhileWaitingForChallengeResponse() {
+        var stateMachine = makeStateMachine()
+        #expect(throws: Never.self) {
+            try stateMachine.sendCommand(
+                .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
+            )
+        }
+        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("c1")) }
+
+        // While the client owes a challenge response, a tagged completion is unexpected.
+        #expect(throws: UnexpectedResponse.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK")))))
+        }
+    }
+
     @Test("sending a continuation response while expecting a normal response throws instead of crashing")
     func sendingContinuationResponseWhileExpectingNormalResponseThrows() {
         // A spurious `.continuationResponse` (e.g. one forwarded after being misparsed from

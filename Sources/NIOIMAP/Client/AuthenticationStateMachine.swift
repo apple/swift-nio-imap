@@ -42,7 +42,11 @@ extension ClientStateMachine {
             case .finished:
                 throw UnexpectedResponse(kind: .authenticationFinished)
             case .waitingForChallengeResponse:
-                throw UnexpectedResponse(kind: .authenticationWaitingForChallengeResponse)
+                // Untagged responses are allowed at any time during authentication, even
+                // between the server's challenge and the client's response.
+                guard case .untagged = response else {
+                    throw UnexpectedResponse(kind: .authenticationWaitingForChallengeResponse)
+                }
             case .waitingForServer:
                 break
             }
