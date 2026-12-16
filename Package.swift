@@ -31,6 +31,7 @@ let package = Package(
             dependencies: [
                 .target(name: "NIOIMAPCore"),
                 .product(name: "NIO", package: "swift-nio"),
+                .product(name: "NIOTLS", package: "swift-nio"),
             ],
             // The documentation is built out-of-band, not by SwiftPM: excluding the catalog
             // keeps it out of the build product instead of being copied in as a resource.
@@ -46,6 +47,8 @@ let package = Package(
                 .target(name: "NIOIMAPCore"),
                 .product(name: "NIO", package: "swift-nio"),
                 .product(name: "NIOTestUtils", package: "swift-nio"),
+                .product(name: "NIOTLS", package: "swift-nio"),
+                .product(name: "NIOSSL", package: "swift-nio-ssl"),
             ],
             swiftSettings: [
                 .enableUpcomingFeature("MemberImportVisibility")

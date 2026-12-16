@@ -262,4 +262,31 @@ struct IMAPInputProcessorTests {
         read.setString("y", at: read.readerIndex)
         #expect(read.withUnsafeReadableBytes { UInt(bitPattern: $0.baseAddress) } == before)
     }
+
+    /// The framing pass keeps an offset into the input and a literal it is inside; kept over a discard,
+    /// they would be applied to the next bytes, and its literal go without a continuation request.
+    @Test("after a discard, the command decoder parses the next bytes afresh")
+    func discardResetsCommandDecoder() throws {
+        let processor = IMAPInputProcessor(CommandDecoder())
+        let partialLiteral = String(repeating: "x", count: 40)
+        try processor.process(buffer: ByteBuffer(string: "A1 LOGIN {50}\r\n" + partialLiteral)) { _ in }
+        processor.discardBufferedInput()
+
+        var synchronizingLiterals = 0
+        try processor.process(buffer: ByteBuffer(string: "A2 LOGIN {1}\r\n")) { command in
+            synchronizingLiterals += command.numberOfSynchronisingLiterals
+        }
+        #expect(synchronizingLiterals == 1)
+    }
+
+    @Test("after a discard, the response decoder parses the next bytes afresh")
+    func discardResetsResponseDecoder() throws {
+        let processor = IMAPInputProcessor(ResponseDecoder())
+        try processor.process(buffer: ByteBuffer(string: "* 1 FETCH (BODY[] {5}\r\nab")) { _ in }
+        processor.discardBufferedInput()
+
+        var responses: [ResponseOrContinuationRequest] = []
+        try processor.process(buffer: ByteBuffer(string: "* 2 EXISTS\r\n")) { responses.append($0) }
+        #expect(responses == [.response(.untagged(.mailboxData(.exists(2))))])
+    }
 }
