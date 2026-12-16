@@ -363,9 +363,7 @@ extension IMAPServerHandlerTests.Helper {
     ) -> EventLoopFuture<Void> {
         let result = self.channel.writeAndFlush(response)
         if wait {
-            #expect(throws: Never.self, sourceLocation: sourceLocation) {
-                try result.wait()
-            }
+            TestUtilities.expectSucceeded(result, sourceLocation: sourceLocation)
         }
         return result
     }

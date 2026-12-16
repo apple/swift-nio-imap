@@ -14,7 +14,7 @@
 
 import NIOIMAPCore
 
-extension ClientStateMachine {
+extension ClientSubstates {
     struct Authentication: Hashable {
         enum State: Hashable {
             /// The client has sent the authentication command

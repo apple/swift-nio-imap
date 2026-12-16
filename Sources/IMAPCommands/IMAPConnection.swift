@@ -221,7 +221,8 @@ public final class IMAPConnection: Sendable {
     ///   handler must not wait for the command to complete — use the stream to observe untagged
     ///   responses and return once you want to stop idling.
     /// - Note: Other commands, including a previous `IDLE` still awaiting its tagged response,
-    ///   must not be pending when `sendIdle(_:)` starts, or be sent while it runs (see #858).
+    ///   must not be pending when `sendIdle(_:)` starts, or be sent while it runs: that fails the
+    ///   connection (#858).
     /// - Throws: ``IMAPConnection/Error`` if the connection fails or is closed. Rethrows
     ///   whatever `handler` throws, unchanged; `DONE` is still sent first, on a best-effort basis.
     /// - Parameter handler: Receives the command's ``Tag`` and the responses that arrive while
@@ -556,9 +557,10 @@ extension IMAPConnection {
                         do {
                             try await outboundWriter.run(outbound: outbound)
                         } catch {
+                            guard let reason = Self.closeReason(forOutboundError: error) else { return }
                             // Tear the connection down: the channel is gone, so anything the
                             // caller does next must fail with this error rather than park.
-                            self.close(reason: .failed(error))
+                            self.close(reason: reason)
                             throw error
                         }
                     }
@@ -640,6 +642,19 @@ extension IMAPConnection {
             case .failed(let error): IMAPConnection.Error(wrapping: error)
             }
         }
+    }
+
+    /// Why the outbound task's failure closes the connection, or `nil` if it leaves that to the
+    /// inbound side.
+    ///
+    /// `nil` for `ChannelError.ioOnClosedChannel`: the channel closed under a write, so the inbound
+    /// side ends too and records why, e.g. the fault `IMAPClientHandler` fired before closing.
+    /// Closing is first-wins: recording this first would hide that fault.
+    static func closeReason(forOutboundError error: any Swift.Error) -> CloseReason? {
+        if let error = error as? ChannelError, error == .ioOnClosedChannel {
+            return nil
+        }
+        return .failed(error)
     }
 
     /// Mark the state as closed:

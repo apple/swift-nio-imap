@@ -17,6 +17,13 @@ import NIOIMAPCore
 import OrderedCollections
 
 /// To be used by a IMAP client implementation.
+///
+/// A fault — a write the protocol state forbids, a server protocol violation, a parse error — fails the
+/// connection: the handler fires the error, fails every pending write (see ``InvalidClientState``), and
+/// closes the channel. Nothing more is flushed, not even writes handed on before the fault.
+///
+/// Pending writes don't fail in write order: those the handler still holds fail first, on the fault;
+/// older ones it handed on unflushed fail later, when the channel closes.
 public final class IMAPClientHandler: ChannelDuplexHandler {
     /// Should receive a raw buffer in, after any TLS.
     public typealias InboundIn = ByteBuffer
@@ -39,7 +46,10 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
     /// Received bytes, parsed where they landed rather than coalesced into one buffer first.
     private let decoder: IMAPInputProcessor<ResponseDecoder>
 
-    private var state: ClientStateMachine
+    private typealias StateMachine = ClientStateMachine<EventLoopPromise<Void>>
+    private typealias Chunk = OutgoingChunk<EventLoopPromise<Void>>
+
+    private var state: StateMachine
 
     public init(
         encodingOptions: EncodingOptions = .automatic,
@@ -56,107 +66,185 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
     }
 
     public func channelInactive(context: ChannelHandlerContext) {
-        let pendingWritePromises = self.state.channelInactive()
-        pendingWritePromises.forEach { $0.fail(ChannelError.ioOnClosedChannel) }
+        self.perform(self.state.channelInactive(), context: context)
         context.fireChannelInactive()
     }
 
+    /// Thrown from the decoder's receiver to stop decoding once the connection failed.
+    private struct ConnectionFailed: Error {}
+
     public func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        // Input after the connection failed is dropped. A decoder that failed rethrows its error.
+        guard !self.state.hasFailed || self.decoder.hasFailed else { return }
         let data = self.unwrapInboundIn(data)
         do {
-            try self.decoder.process(buffer: data) { response in
-                try self.handleResponseOrContinuationRequest(response, context: context)
+            try self.decoder.process(buffer: data) { input in
+                var effects = self.receive(input)
+                if effects.fault != nil {
+                    effects = Self.attachingFaultedPromise(effects)
+                }
+                self.perform(effects, of: input, context: context)
+                // Keyed on the state, not the effects: a callback run by `perform` may have failed the
+                // connection, e.g. by writing a part the state forbids.
+                guard !self.state.hasFailed else { throw ConnectionFailed() }
             }
-        } catch let error as UnexpectedResponse {
-            error.activePromise?.fail(error)
-            context.fireErrorCaught(error)
+        } catch is ConnectionFailed {
+            return
         } catch {
+            // A decoder error: fails what's pending the first time, and is fired on every read.
+            let failure: Failure = self.state.hasFailed ? .repeated : .first
+            self.perform(self.state.failConnection(error), context: context)
             context.fireErrorCaught(error)
+            guard failure == .first else { return }
+            self.shutDown(context: context)
         }
+    }
+
+    /// Whether an error is the first to fail the connection.
+    private enum Failure {
+        case first
+        case repeated
+    }
+
+    /// Bytes received and not yet parsed. For tests.
+    internal var bufferedInputByteCount: Int {
+        self.decoder.bufferedByteCount
     }
 
     public func handlerAdded(context: ChannelHandlerContext) {
         context.fireChannelActive()
     }
 
-    private func handleResponseOrContinuationRequest(
-        _ response: ResponseOrContinuationRequest,
-        context: ChannelHandlerContext
-    ) throws {
-        switch response {
-        case .continuationRequest(let continuationRequest):
-            let action = try self.state.receiveContinuationRequest(continuationRequest)
-            self.handleContinuationRequestAction(action, request: continuationRequest, context: context)
+    private func receive(_ input: ResponseOrContinuationRequest) -> StateMachine.Effects {
+        switch input {
         case .response(let response):
-            let actions = try self.state.receiveResponse(response)
-            // Write what the response released before succeeding promises and forwarding the
-            // response, so that anything written in reaction to those goes out after it.
-            self.writeChunks(actions.compactMap(\.chunk), context: context)
-            for case .succeed(let promise) in actions {
-                promise?.succeed()
-            }
-            context.fireChannelRead(self.wrapInboundOut(response))
-            self.state.encodingOptions.updateAutomaticOptions(response: response)
-        }
-    }
-
-    private func handleContinuationRequestAction(
-        _ action: ClientStateMachine.ContinuationRequestAction,
-        request: ContinuationRequest,
-        context: ChannelHandlerContext
-    ) {
-        switch action {
-        case .sendChunks(let chunks):
-            self.writeChunks(chunks, context: context)
-            context.fireUserInboundEventTriggered(request)
-        case .fireIdleStarted(let chunks):
-            // Before forwarding `.idleStarted`, so that anything written in reaction to it goes
-            // out after a DONE that was held back for the confirmation.
-            self.writeChunks(chunks, context: context)
-            context.fireChannelRead(self.wrapInboundOut(.idleStarted))
-            context.fireUserInboundEventTriggered(request)
-        case .fireAuthenticationChallenge:
-            switch request {
-            case .responseText:
-                // No valid base64, so forward on an empty challenge
-                context.fireChannelRead(self.wrapInboundOut(.authenticationChallenge([])))
-            case .data(let bytes):
-                context.fireChannelRead(self.wrapInboundOut(.authenticationChallenge(bytes)))
-            }
+            self.state.receiveResponse(response)
+        case .continuationRequest(let request):
+            self.state.receiveContinuationRequest(request)
         }
     }
 
     public func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
         switch self.unwrapOutboundIn(data) {
         case .part(let command):
-            do {
-                switch try self.state.sendCommand(command, promise: promise) {
-                case .write(let chunk):
-                    self.writeChunk(chunk, context: context)
-                case .succeed(let promise):
-                    promise?.succeed()
-                case nil:
-                    break
-                }
-            } catch {
-                context.fireErrorCaught(error)
-                promise?.fail(error)
-            }
+            self.perform(self.state.sendCommand(command, promise: promise), context: context)
         case .setEncodingOptions(let options):
             state.encodingOptions.userOptions = options
             promise?.succeed()
         }
     }
 
-    private func writeChunks(_ chunks: [OutgoingChunk], context: ChannelHandlerContext) {
-        guard chunks.count > 0 else { return }
-        chunks.forEach { chunk in
-            self.writeChunk(chunk, context: context)
-        }
-        context.flush()  // we wouldn't reach this point if we hadn't already flushed
+    public func flush(context: ChannelHandlerContext) {
+        self.perform(self.state.flush(), context: context)
+        // Once the connection failed, writes handed on before must not go out: closing fails them.
+        guard !self.state.hasFailed else { return }
+        context.flush()
     }
 
-    private func writeChunk(_ chunk: OutgoingChunk, context: ChannelHandlerContext) {
+    // MARK: - Effects
+
+    /// Performs the effects of a write, flush, or `channelInactive`, in the order `ClientStateMachine`
+    /// documents. These have no input to forward.
+    private func perform(_ effects: StateMachine.Effects, context: ChannelHandlerContext) {
+        assert(effects.forward == .none, "Only reads forward")
+        self.writeChunks(effects.writes, context: context)
+        self.complete(effects.completions, context: context)
+        self.fire(effects.fault, context: context)
+    }
+
+    /// Performs the effects of reading `input`, in the order `ClientStateMachine` documents. What the
+    /// read released was flushed by the user already, so it's flushed here.
+    private func perform(
+        _ effects: StateMachine.Effects,
+        of input: ResponseOrContinuationRequest,
+        context: ChannelHandlerContext
+    ) {
+        // A promise callback run below may fail the connection, which closes the channel: nothing may
+        // be forwarded after that. A failure in `effects` itself, e.g. `* BYE`, still forwards.
+        let failedBefore = self.state.hasFailed
+        self.writeChunks(effects.writes, context: context)
+        if !effects.writes.isEmpty {
+            context.flush()
+        }
+        self.complete(effects.completions, context: context)
+        if failedBefore || !self.state.hasFailed {
+            self.forward(effects.forward, of: input, context: context)
+        }
+        self.fire(effects.fault, context: context)
+    }
+
+    private func writeChunks(_ chunks: [Chunk], context: ChannelHandlerContext) {
+        for index in chunks.indices {
+            self.writeChunk(chunks[index], context: context)
+        }
+    }
+
+    private func complete(_ completions: [StateMachine.Completion], context: ChannelHandlerContext) {
+        for index in completions.indices {
+            switch completions[index] {
+            case .succeed(let promise):
+                promise?.succeed()
+            case .fail(let promise, let error):
+                promise?.fail(error)
+            }
+        }
+    }
+
+    /// Fires the fault, which the state machine reports once, then closes.
+    private func fire(_ fault: StateMachine.Fault?, context: ChannelHandlerContext) {
+        guard let fault else { return }
+        context.fireErrorCaught(fault.error)
+        self.shutDown(context: context)
+    }
+
+    /// After the connection failed: drops unparsed input, which would never be parsed, and closes, so
+    /// that an app ignoring `errorCaught` isn't left with a dead connection, and writes NIO holds
+    /// unflushed fail rather than go out. Re-enters `channelInactive`, which finds nothing left to fail.
+    private func shutDown(context: ChannelHandlerContext) {
+        self.decoder.discardInput()
+        context.close(promise: nil)
+    }
+
+    private func forward(
+        _ forward: StateMachine.Forward,
+        of input: ResponseOrContinuationRequest,
+        context: ChannelHandlerContext
+    ) {
+        switch forward {
+        case .none:
+            return
+        case .response:
+            guard case .response(let response) = input else { preconditionFailure("No response to forward") }
+            context.fireChannelRead(self.wrapInboundOut(response))
+            self.state.encodingOptions.updateAutomaticOptions(response: response)
+        case .continuationRequest:
+            guard case .continuationRequest(let request) = input else { preconditionFailure("No request to forward") }
+            context.fireUserInboundEventTriggered(request)
+        case .idleStarted:
+            guard case .continuationRequest(let request) = input else { preconditionFailure("No request to forward") }
+            context.fireChannelRead(self.wrapInboundOut(.idleStarted))
+            context.fireUserInboundEventTriggered(request)
+        case .authenticationChallenge:
+            guard case .continuationRequest(let request) = input else { preconditionFailure("No request to forward") }
+            context.fireChannelRead(self.wrapInboundOut(.authenticationChallenge(request.challenge)))
+        }
+    }
+
+    /// Sets the fired ``UnexpectedResponse``'s ``UnexpectedResponse/activePromise`` to the pending
+    /// literal's promise, which the fault failed. Not on the error the promise fails with:
+    /// that would form a cycle, promise → future → error → promise.
+    private static func attachingFaultedPromise(_ effects: StateMachine.Effects) -> StateMachine.Effects {
+        guard var fault = effects.fault?.error as? UnexpectedResponse, let promise = effects.fault?.orphanedPromise
+        else {
+            return effects
+        }
+        fault.activePromise = promise
+        var effects = effects
+        effects.fault?.error = fault
+        return effects
+    }
+
+    private func writeChunk(_ chunk: Chunk, context: ChannelHandlerContext) {
         // A chunk usually becomes one write. It becomes several when it carries a payload the encoder
         // kept by reference — an `APPEND` message — because writing that payload on its own is what
         // keeps it from being copied, and NIO gathers the writes into one `writev` anyway. See
@@ -188,7 +276,7 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
     /// Writes one of a chunk's buffers, resolving the chunk's promise on the last of them.
     private func write(
         _ bytes: ByteBuffer,
-        of chunk: OutgoingChunk,
+        of chunk: Chunk,
         position: BufferPosition,
         context: ChannelHandlerContext
     ) {
@@ -205,17 +293,6 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
             context.write(outbound).cascadeFailure(to: promise)
         }
     }
-
-    public func flush(context: ChannelHandlerContext) {
-        do {
-            for chunk in try self.state.flush() {
-                self.writeChunk(chunk, context: context)
-            }
-        } catch {
-            context.fireErrorCaught(error)
-        }
-        context.flush()
-    }
 }
 
 extension IMAPClientHandler {
@@ -229,3 +306,15 @@ extension IMAPClientHandler {
 // single `EventLoop`, so it is deliberately non-`Sendable`.
 @available(*, unavailable)
 extension IMAPClientHandler: Sendable {}
+
+extension ContinuationRequest {
+    /// An `AUTHENTICATE` challenge: the request's bytes, or empty for text, which isn't valid base64.
+    fileprivate var challenge: [UInt8] {
+        switch self {
+        case .responseText:
+            []
+        case .data(let bytes):
+            bytes
+        }
+    }
+}
