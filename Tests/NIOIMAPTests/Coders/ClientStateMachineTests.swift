@@ -586,8 +586,16 @@ extension ClientStateMachineTests {
             )
         }
 
-        // machine is authenticating, so sending an untagged response should be ignored
+        // Machine is authenticating, so an untagged response must not end authentication.
         #expect(throws: Never.self) { try stateMachine.receiveResponse(.untagged(.enableData([.metadata]))) }
+
+        // The authentication exchange must still accept a challenge and its response.
+        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("c1")) }
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.continuationResponse("r1")) }
+        #expect(throws: Never.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK")))))
+        }
+        #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) }
     }
 
     @Test("authentication workflow unexpected response")
