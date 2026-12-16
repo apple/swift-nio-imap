@@ -708,6 +708,182 @@ struct IMAPClientHandlerTests {
         }
     }
 
+    // MARK: Writes from error callbacks (#910)
+
+    /// Records every error and, if asked, writes `L1 LOGOUT` on each, like an app that logs out on any
+    /// error.
+    final class ErrorReactor: ChannelInboundHandler {
+        typealias InboundIn = Response
+        typealias OutboundOut = IMAPClientHandler.Message
+
+        enum Reaction {
+            case none
+            case writeLogout
+        }
+
+        /// Stops a recursion short of a stack overflow, should it come back.
+        static let depthCap = 10
+
+        let reaction: Reaction
+        var depth = 0
+        var maximumDepth = 0
+        var errors: [any Error] = []
+        var logoutResults: [EventLoopFuture<Void>] = []
+
+        init(reacting reaction: Reaction) {
+            self.reaction = reaction
+        }
+
+        func errorCaught(context: ChannelHandlerContext, error: any Error) {
+            self.errors.append(error)
+            self.depth += 1
+            defer { self.depth -= 1 }
+            self.maximumDepth = max(self.maximumDepth, self.depth)
+            guard self.reaction == .writeLogout, self.depth < Self.depthCap else { return }
+
+            let promise = context.eventLoop.makePromise(of: Void.self)
+            self.logoutResults.append(promise.futureResult)
+            let logout = TaggedCommand(tag: "L1", command: .logout)
+            context.writeAndFlush(self.wrapOutboundOut(.part(.tagged(logout))), promise: promise)
+        }
+
+        var errorTypeNames: [String] {
+            self.errors.map { "\(type(of: $0))" }
+        }
+    }
+
+    /// What makes the handler raise an error, and so the reactor write.
+    enum ErrorTrigger: CustomTestStringConvertible, CaseIterable {
+        /// An unknown tag: a server protocol violation.
+        case unexpectedResponse
+        case parseError
+        /// An upstream error while idling: tagged writes are invalid until DONE.
+        case upstreamErrorWhileIdling
+        /// An upstream error while `L1` runs: writing `L1` again duplicates the tag.
+        case upstreamErrorWhileTagRuns
+
+        var testDescription: String {
+            switch self {
+            case .unexpectedResponse: "unexpected response"
+            case .parseError: "parse error"
+            case .upstreamErrorWhileIdling: "upstream error while idling"
+            case .upstreamErrorWhileTagRuns: "upstream error while the tag runs"
+            }
+        }
+    }
+
+    struct UpstreamError: Error {}
+
+    @Test("a write from errorCaught can't recurse: the first fault closes, later writes fail quietly", arguments: ErrorTrigger.allCases)
+    func writeFromErrorCaughtDoesNotRecurse(trigger: ErrorTrigger) {
+        var helper = Helper()
+        defer {
+            helper.check()
+        }
+        let reactor = ErrorReactor(reacting: .writeLogout)
+        #expect(throws: Never.self) { try helper.channel.pipeline.syncOperations.addHandler(reactor) }
+
+        // The trigger's error, then that of the LOGOUT written in reaction, if that one is rejected.
+        let expectedErrors: [String]
+        switch trigger {
+        case .unexpectedResponse:
+            helper.writeInbound("Z9 OK done\r\n")
+            expectedErrors = ["UnexpectedResponse"]
+        case .parseError:
+            helper.writeInbound(")(\r\n")
+            expectedErrors = ["IMAPDecoderError"]
+        case .upstreamErrorWhileIdling:
+            helper.writeOutbound(.tagged(.init(tag: "A1", command: .idleStart)), wait: false)
+            helper.expectOutboundString("A1 IDLE\r\n")
+            helper.writeInbound("+ idling\r\n")
+            helper.expectInbound(.idleStarted)
+            helper.channel.pipeline.fireErrorCaught(UpstreamError())
+            expectedErrors = ["UpstreamError", "InvalidCommandForState"]
+        case .upstreamErrorWhileTagRuns:
+            helper.writeOutbound(.tagged(.init(tag: "L1", command: .noop)))
+            helper.expectOutboundString("L1 NOOP\r\n")
+            helper.channel.pipeline.fireErrorCaught(UpstreamError())
+            expectedErrors = ["UpstreamError", "DuplicateCommandTag"]
+        }
+
+        #expect(reactor.maximumDepth == expectedErrors.count)
+        #expect(reactor.errorTypeNames == expectedErrors)
+        #expect(helper.isClosed)
+        helper.expectNoOutboundString()
+
+        // One LOGOUT per error; the last, written after the fault, failed without firing.
+        #expect(reactor.logoutResults.count == expectedErrors.count)
+        guard let lastLogout = reactor.logoutResults.last else { return }
+        TestUtilities.expectFailed(lastLogout, with: InvalidClientState.self)
+    }
+
+    @Test("a write from the rejected write's failure callback doesn't go out or fire")
+    func writeFromRejectedWriteCallbackIsQuiet() {
+        var helper = Helper()
+        defer {
+            helper.check()
+        }
+        let reactor = ErrorReactor(reacting: .none)
+        #expect(throws: Never.self) { try helper.channel.pipeline.syncOperations.addHandler(reactor) }
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .noop)))
+        helper.expectOutboundString("A1 NOOP\r\n")
+
+        // IDLE behind a running command is rejected; its callback logs out.
+        let channel = helper.channel
+        let logout = NIOLoopBoundBox<EventLoopFuture<Void>?>(nil, eventLoop: channel.eventLoop)
+        let idle = channel.eventLoop.makePromise(of: Void.self)
+        idle.futureResult.whenFailure { _ in
+            logout.value = channel.writeAndFlush(
+                IMAPClientHandler.Message.part(.tagged(.init(tag: "L1", command: .logout)))
+            )
+        }
+        channel.writeAndFlush(IMAPClientHandler.Message.part(.tagged(.init(tag: "A2", command: .idleStart))), promise: idle)
+
+        #expect(reactor.errorTypeNames == ["InvalidCommandForState"])
+        #expect(helper.isClosed)
+        helper.expectNoOutboundString()
+        guard let logoutResult = logout.value else {
+            Issue.record("Expected the IDLE to fail")
+            return
+        }
+        TestUtilities.expectFailed(logoutResult, with: InvalidClientState.self)
+    }
+
+    @Test("a write from the faulted literal's failure callback doesn't go out or fire")
+    func writeFromFaultedLiteralCallbackIsQuiet() {
+        var helper = Helper()
+        defer {
+            helper.check()
+        }
+        let reactor = ErrorReactor(reacting: .none)
+        #expect(throws: Never.self) { try helper.channel.pipeline.syncOperations.addHandler(reactor) }
+
+        // A1's literal waits for `+`; its tagged OK instead is a fault that fails A1's promise.
+        let channel = helper.channel
+        let noop = NIOLoopBoundBox<EventLoopFuture<Void>?>(nil, eventLoop: channel.eventLoop)
+        let login = channel.eventLoop.makePromise(of: Void.self)
+        login.futureResult.whenFailure { _ in
+            noop.value = channel.writeAndFlush(
+                IMAPClientHandler.Message.part(.tagged(.init(tag: "A2", command: .noop)))
+            )
+        }
+        channel.writeAndFlush(
+            IMAPClientHandler.Message.part(.tagged(.init(tag: "A1", command: .login(username: "å", password: "p")))),
+            promise: login
+        )
+        helper.expectOutboundString("A1 LOGIN {2}\r\n")
+        helper.writeInbound("A1 OK\r\n")
+
+        #expect(reactor.errorTypeNames == ["UnexpectedResponse"])
+        #expect(helper.isClosed)
+        helper.expectNoOutboundString()
+        guard let noopResult = noop.value else {
+            Issue.record("Expected the LOGIN to fail")
+            return
+        }
+        TestUtilities.expectFailed(noopResult, with: InvalidClientState.self)
+    }
+
     @Test("DONE written before the IDLE confirmation is held until it arrives")
     func doneBeforeConfirmationIsHeld() {
         var helper = Helper()
@@ -1603,7 +1779,8 @@ extension IMAPClientHandlerTests {
             #expect(throws: Never.self, sourceLocation: sourceLocation) {
                 // Flushes below the handler: `EmbeddedChannel`'s close leaves unflushed writes pending,
                 // and their leaked promises trap. Flushed, they are left over and fail the check instead.
-                try self.channel.pipeline.syncOperations.context(handler: self.clientHandler).flush()
+                // Gone once a close completed, e.g. after `isClosed` ran the loop: nothing left to flush.
+                try? self.channel.pipeline.syncOperations.context(handler: self.clientHandler).flush()
                 // A fault may have closed it already.
                 isClean = try self.channel.finish(acceptAlreadyClosed: true).isClean
             }
@@ -1688,6 +1865,13 @@ extension IMAPClientHandlerTests.Helper {
     }
 
     /// The outcome of a write, or `nil` while it is pending; see ``TestUtilities/outcome(of:)``.
+    /// Whether the channel was closed. Never `isActive`: the channel isn't connected.
+    var isClosed: Bool {
+        // `closeFuture` completes on a later event loop tick.
+        self.channel.embeddedEventLoop.run()
+        return self.outcome(of: self.channel.closeFuture) != nil
+    }
+
     func outcome(of future: EventLoopFuture<Void>) -> Result<Void, any Error>? {
         TestUtilities.outcome(of: future)
     }
