@@ -637,6 +637,76 @@ struct IMAPClientHandlerTests {
         }
     }
 
+    @Test("a tagged response for a queued, unflushed command is unexpected")
+    func taggedResponseForQueuedUnflushedCommandIsUnexpected() {
+        var helper = Helper()
+        defer {
+            helper.check()
+        }
+
+        // A1 LOGIN {2} waits for `+`.
+        helper.writeOutbound(
+            .tagged(.init(tag: "A1", command: .login(username: "å", password: "ß"))),
+            wait: false
+        )
+        helper.expectOutboundString("A1 LOGIN {2}\r\n")
+
+        // A3 is written without flushing, so it stays queued behind A1's literals.
+        helper.channel.write(
+            IMAPClientHandler.Message.part(.tagged(.init(tag: "A3", command: .noop))),
+            promise: nil
+        )
+        helper.expectNoOutboundString()
+
+        // Both literals go out; the unflushed A3 does not.
+        helper.writeInbound("+ OK\r\n")
+        helper.expectOutboundString("å {2}\r\n")
+        helper.writeInbound("+ OK\r\n")
+        helper.expectOutboundString("ß\r\n")
+        helper.writeInbound("A1 OK ok\r\n")
+        helper.expectInbound(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "ok")))))
+        helper.expectNoOutboundString()
+
+        // The server cannot have seen A3, so this response is unexpected.
+        #expect(throws: UnexpectedResponse.self) {
+            try helper.channel.writeInbound(ByteBuffer("A3 OK ok\r\n"))
+        }
+        helper.expectNoOutboundString()
+    }
+
+    @Test("an unflushed command goes out when flushed, and only then can complete")
+    func unflushedCommandCompletesOnlyAfterItIsSent() {
+        var helper = Helper()
+        defer {
+            helper.check()
+        }
+
+        helper.writeOutbound(
+            .tagged(.init(tag: "A1", command: .login(username: "å", password: "ß"))),
+            wait: false
+        )
+        helper.expectOutboundString("A1 LOGIN {2}\r\n")
+        helper.channel.write(
+            IMAPClientHandler.Message.part(.tagged(.init(tag: "A3", command: .noop))),
+            promise: nil
+        )
+        helper.expectNoOutboundString()
+
+        helper.writeInbound("+ OK\r\n")
+        helper.expectOutboundString("å {2}\r\n")
+        helper.writeInbound("+ OK\r\n")
+        helper.expectOutboundString("ß\r\n")
+        helper.writeInbound("A1 OK ok\r\n")
+        helper.expectInbound(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "ok")))))
+        helper.expectNoOutboundString()
+
+        // A1 has completed. Only now does flushing send A3.
+        helper.channel.flush()
+        helper.expectOutboundString("A3 NOOP\r\n")
+        helper.writeInbound("A3 OK ok\r\n")
+        helper.expectInbound(.tagged(.init(tag: "A3", state: .ok(.init(code: nil, text: "ok")))))
+    }
+
     @Test(
         "parts out of context fail the write, not the process",
         arguments: [
