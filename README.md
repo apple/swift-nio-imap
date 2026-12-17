@@ -41,7 +41,7 @@ import IMAPCommands
 let configuration = IMAPConnection.Configuration(
     hostname: "mail.example.com",
     port: 993,
-    useTLS: true,
+    tls: .implicit(IMAPConnection.Configuration.defaultTLSConfiguration),
     logging: .noLogging
 )
 

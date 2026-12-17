@@ -16,7 +16,7 @@
 import NIOSSL
 import Testing
 
-/// `IMAPConnection.Configuration.tlsConfiguration`, against a loopback server speaking TLS
+/// `IMAPConnection.Configuration.TLS`, against a loopback server speaking TLS
 /// with a self-signed certificate for `localhost`.
 private enum TLSConfigurationTests {
     @Test(.timeLimit(.minutes(1)))
@@ -68,14 +68,15 @@ private enum TLSConfigurationTests {
     }
 
     @Test
-    static func defaultRequiresTLS13() {
-        let configuration = IMAPConnection.Configuration(
-            hostname: "mail.example.com",
-            port: 993,
-            useTLS: true,
-            logging: .noLogging
-        )
-        #expect(configuration.tlsConfiguration.minimumTLSVersion == .tlsv13)
+    static func defaultRequiresTLS13() throws {
+        #expect(IMAPConnection.Configuration.defaultTLSConfiguration.minimumTLSVersion == .tlsv13)
+
+        let parsed = try IMAPConnection.Configuration(serverText: "mail.example.com", logging: .noLogging)
+        guard case .implicit(let tls) = parsed.tls else {
+            Issue.record("Expected TLS, got \(parsed.tls)")
+            return
+        }
+        #expect(tls.minimumTLSVersion == .tlsv13)
     }
 
     @Test
@@ -83,7 +84,7 @@ private enum TLSConfigurationTests {
         let plain = IMAPConnection.Configuration(
             hostname: "mail.example.com",
             port: 993,
-            useTLS: true,
+            tls: .implicit(IMAPConnection.Configuration.defaultTLSConfiguration),
             logging: .noLogging
         )
         #expect(
@@ -91,15 +92,21 @@ private enum TLSConfigurationTests {
                 == IMAPConnection.Configuration(
                     hostname: "mail.example.com",
                     port: 993,
-                    useTLS: true,
-                    tlsConfiguration: IMAPConnection.Configuration.defaultTLSConfiguration,
+                    tls: .implicit(IMAPConnection.Configuration.defaultTLSConfiguration),
                     logging: .noLogging
                 )
         )
 
+        var lenientTLS = IMAPConnection.Configuration.defaultTLSConfiguration
+        lenientTLS.minimumTLSVersion = .tlsv12
         var lenient = plain
-        lenient.tlsConfiguration.minimumTLSVersion = .tlsv12
+        lenient.tls = .implicit(lenientTLS)
         #expect(plain != lenient)
+
+        var disabled = plain
+        disabled.tls = .disabled
+        #expect(plain != disabled)
+        #expect(disabled.tls == .disabled)
     }
 
     // MARK: -
@@ -108,8 +115,7 @@ private enum TLSConfigurationTests {
         IMAPConnection.Configuration(
             hostname: "localhost",
             port: port,
-            useTLS: true,
-            tlsConfiguration: tls,
+            tls: .implicit(tls),
             logging: .noLogging
         )
     }

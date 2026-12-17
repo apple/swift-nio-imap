@@ -32,16 +32,20 @@ extension IMAPConnection {
             case unixDomainSocket(path: String)
         }
 
-        /// Whether to use TLS for the connection.
-        public var useTLS: Bool
+        /// Whether and how the connection uses TLS.
+        public var tls: TLS
 
-        /// The TLS settings for the connection, used when ``useTLS`` is `true`.
-        ///
-        /// Defaults to ``defaultTLSConfiguration``: the platform's trust roots, full certificate
-        /// verification, and TLS 1.3 or later. Set `minimumTLSVersion` to `.tlsv12` for a server
-        /// that doesn't offer TLS 1.3 yet, `trustRoots` for a server whose certificate a private CA
-        /// issued, or a client certificate.
-        public var tlsConfiguration: TLSConfiguration
+        /// Whether and how a connection uses TLS.
+        public enum TLS: Sendable {
+            /// The connection doesn't use TLS.
+            case disabled
+            /// The connection speaks TLS from the start, with these settings, as on port 993.
+            ///
+            /// ``IMAPConnection/Configuration/defaultTLSConfiguration`` gives the platform's trust
+            /// roots, full certificate verification, and TLS 1.3 or later. Start from it to trust a
+            /// private certificate authority or to present a client certificate.
+            case implicit(TLSConfiguration)
+        }
 
         /// The TLS settings used unless others are given: `TLSConfiguration.makeClientConfiguration()`
         /// with `minimumTLSVersion` set to `.tlsv13`.
@@ -73,26 +77,27 @@ extension IMAPConnection {
 
         public init(
             endpoint: Endpoint,
-            useTLS: Bool,
-            tlsConfiguration: TLSConfiguration = defaultTLSConfiguration,
+            tls: TLS,
             logging: Logging
         ) {
             self.endpoint = endpoint
-            self.useTLS = useTLS
-            self.tlsConfiguration = tlsConfiguration
+            self.tls = tls
             self.logging = logging
         }
     }
 }
 
-extension IMAPConnection.Configuration: Equatable {
+extension IMAPConnection.Configuration: Equatable {}
+
+extension IMAPConnection.Configuration.TLS: Equatable {
     /// `TLSConfiguration` isn't `Equatable`; its settings are compared with
     /// `TLSConfiguration.bestEffortEquals(_:)`.
     public static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.endpoint == rhs.endpoint
-            && lhs.useTLS == rhs.useTLS
-            && lhs.logging == rhs.logging
-            && lhs.tlsConfiguration.bestEffortEquals(rhs.tlsConfiguration)
+        switch (lhs, rhs) {
+        case (.disabled, .disabled): true
+        case (.implicit(let l), .implicit(let r)): l.bestEffortEquals(r)
+        case (.disabled, _), (.implicit, _): false
+        }
     }
 }
 
@@ -100,14 +105,12 @@ extension IMAPConnection.Configuration {
     public init(
         hostname: String,
         port: UInt16,
-        useTLS: Bool,
-        tlsConfiguration: TLSConfiguration = defaultTLSConfiguration,
+        tls: TLS,
         logging: Logging
     ) {
         self.init(
             endpoint: .hostname(hostname, port: port),
-            useTLS: useTLS,
-            tlsConfiguration: tlsConfiguration,
+            tls: tls,
             logging: logging
         )
     }
@@ -132,7 +135,7 @@ extension IMAPConnection.Configuration {
         self.init(
             hostname: hostname,
             port: port,
-            useTLS: port == 993,
+            tls: port == 993 ? .implicit(Self.defaultTLSConfiguration) : .disabled,
             logging: logging
         )
     }
@@ -183,7 +186,7 @@ extension IMAPConnection.Configuration {
             self.init(hostname: String(hostname), port: port, logging: logging)
         } else {
             guard Self.isValidHostname(text) else { return nil }
-            self.init(hostname: text, port: 993, useTLS: true, logging: logging)
+            self.init(hostname: text, port: 993, tls: .implicit(Self.defaultTLSConfiguration), logging: logging)
         }
     }
 

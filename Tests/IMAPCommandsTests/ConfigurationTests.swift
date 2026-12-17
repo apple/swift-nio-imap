@@ -23,7 +23,7 @@ private enum ConfigurationTests {
                 == IMAPConnection.Configuration(
                     hostname: "mail.example.com",
                     port: 993,
-                    useTLS: true,
+                    tls: .implicit(IMAPConnection.Configuration.defaultTLSConfiguration),
                     logging: .noLogging
                 )
         )
@@ -33,7 +33,7 @@ private enum ConfigurationTests {
                 == IMAPConnection.Configuration(
                     hostname: "mail.example.com",
                     port: 993,
-                    useTLS: true,
+                    tls: .implicit(IMAPConnection.Configuration.defaultTLSConfiguration),
                     logging: .noLogging
                 )
         )
@@ -43,7 +43,7 @@ private enum ConfigurationTests {
                 == IMAPConnection.Configuration(
                     hostname: "mail.example.com",
                     port: 143,
-                    useTLS: false,
+                    tls: .disabled,
                     logging: .noLogging
                 )
         )
@@ -53,7 +53,7 @@ private enum ConfigurationTests {
                 == IMAPConnection.Configuration(
                     hostname: "mail.example.com",
                     port: 1000,
-                    useTLS: false,
+                    tls: .disabled,
                     logging: .noLogging
                 )
         )
@@ -67,7 +67,7 @@ private enum ConfigurationTests {
                 == IMAPConnection.Configuration(
                     hostname: "mail.example.com",
                     port: 993,
-                    useTLS: true,
+                    tls: .implicit(IMAPConnection.Configuration.defaultTLSConfiguration),
                     logging: .noLogging
                 )
         )

@@ -139,6 +139,6 @@ enum IMAPConnectionIdleTests {
 
 extension IMAPConnection.Configuration {
     fileprivate static func loopback(port: UInt16) -> Self {
-        IMAPConnection.Configuration(hostname: "127.0.0.1", port: port, useTLS: false, logging: .noLogging)
+        IMAPConnection.Configuration(hostname: "127.0.0.1", port: port, tls: .disabled, logging: .noLogging)
     }
 }

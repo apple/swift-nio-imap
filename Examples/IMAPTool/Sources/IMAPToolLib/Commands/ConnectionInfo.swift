@@ -149,7 +149,7 @@ public struct ConnectionInfo: ParsableArguments, Sendable {
             return IMAPConnection.Configuration(
                 hostname: resolved.hostname,
                 port: resolved.port,
-                useTLS: resolved.useTLS,
+                tls: resolved.useTLS ? .implicit(IMAPConnection.Configuration.defaultTLSConfiguration) : .disabled,
                 logging: connectionLogging
             )
         }
