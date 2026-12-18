@@ -251,7 +251,12 @@ struct ClientStateMachine {
     var encodingOptions: ClientEncodingOptions
 
     var state: State = .expectingNormalResponse
+    /// Tags of commands whose first chunk has been sent. Only these can be completed by a tagged
+    /// response.
     private var activeCommandTags: Set<Command.Tag> = []
+    /// Tags of commands that are still waiting in `queuedCommands` to be sent. They are taken, so
+    /// the tag can't be reused, but the server cannot have seen them yet.
+    private var queuedCommandTags: Set<Command.Tag> = []
     // We mark where we should write up to at the next opportunity
     // using the `flush` method called from the channel handler.
     private var queuedCommands: MarkedCircularBuffer<(CommandStreamPart, EventLoopPromise<Void>?)> = .init(
@@ -306,6 +311,9 @@ struct ClientStateMachine {
 
     mutating func _receiveResponse(_ response: Response) throws -> [OutboundAction] {
         if let tag = response.tag {
+            // A tag is active only once its command's first chunk was sent. A response for a command
+            // that is still queued (for example behind a literal awaiting `+`) is as unexpected as
+            // one for a tag that was never used: the server cannot have seen it yet.
             guard self.activeCommandTags.remove(tag) != nil else {
                 throw UnexpectedResponse(
                     kind: .commandCompletionWithUnknownTag(tag: tag)
@@ -411,10 +419,12 @@ struct ClientStateMachine {
         }
 
         if let tag = command.tag {
-            let (inserted, _) = self.activeCommandTags.insert(tag)
-            guard inserted else {
+            // A tag is taken as soon as its command is queued, so a command waiting to be sent can't
+            // be reused either. It becomes active only once it is actually sent.
+            guard !self.activeCommandTags.contains(tag), !self.queuedCommandTags.contains(tag) else {
                 throw DuplicateCommandTag(tag: tag)
             }
+            self.queuedCommandTags.insert(tag)
         }
         self.queuedCommands.append((command, promise))
 
@@ -693,10 +703,12 @@ extension ClientStateMachine {
         return .init(chunks: results, nextContext: nil)
     }
 
-    /// Throws if another command is running, for example a previous IDLE that still awaits its
-    /// tagged response. Callers must ensure command pipelining compatibility.
+    /// Throws if another command is running or waiting to be sent, for example a previous IDLE that
+    /// still awaits its tagged response. Callers must ensure command pipelining compatibility.
     private func guardAgainstMultipleRunningCommands(_ command: TaggedCommand) throws {
-        guard self.activeCommandTags.count == 1 else {
+        // The command being sent has already left `queuedCommandTags` and is not active yet, so
+        // both sets must be empty for it to run alone.
+        guard self.activeCommandTags.isEmpty, self.queuedCommandTags.isEmpty else {
             throw InvalidCommandForState(.tagged(command))
         }
     }
@@ -736,15 +748,17 @@ extension ClientStateMachine {
             preconditionFailure("You can't send a non-existent command")
         }
 
-        do {
-            return try self.sendNextCommand(command, promise: promise)
-        } catch let error as InvalidCommandForState {
-            // The part is dropped, so its tag isn't running. For example, `A2 IDLE` behind a running `A1 NOOP`.
-            if let tag = command.tag {
-                self.activeCommandTags.remove(tag)
-            }
-            throw error
+        // The part has left the queue. Its tag is not active yet: if sending throws, the part is
+        // dropped and its tag is free again, as before. Only a part that was sent becomes active,
+        // and with it the only tag the server can legitimately complete.
+        if let tag = command.tag {
+            self.queuedCommandTags.remove(tag)
         }
+        let chunks = try self.sendNextCommand(command, promise: promise)
+        if chunks != nil, let tag = command.tag {
+            self.activeCommandTags.insert(tag)
+        }
+        return chunks
     }
 
     private mutating func sendNextCommand(

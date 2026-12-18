@@ -1190,3 +1190,161 @@ extension ClientStateMachineTests {
         #expect(stateMachine.state == .error)
     }
 }
+
+// MARK: - Queued commands
+
+// A tag is taken when its command is queued, but the server cannot answer it until the command has
+// actually been sent. A tagged response for a command still waiting in the queue (behind a literal,
+// or an IDLE awaiting its confirmation) is unexpected, just like a response for a tag never used.
+extension ClientStateMachineTests {
+    @Test("a tagged response for an unflushed command queued behind a literal is unexpected")
+    func taggedResponseForQueuedCommandBehindLiteralIsUnexpected() throws {
+        var stateMachine = makeStateMachine()
+        // A1 LOGIN {2} waits for `+`: its tag has been sent and is active.
+        #expect(
+            try stateMachine.sendCommand(
+                .tagged(.init(tag: "A1", command: .login(username: "å", password: "ß")))
+            ) != nil
+        )
+        // A3 was written, but not flushed, so it waits in the queue behind A1's literals.
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))) == nil)
+        // Its tag is taken even while it waits.
+        let duplicate = #expect(throws: DuplicateCommandTag.self) {
+            try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop)))
+        }
+        #expect(duplicate?.tag == "A3")
+
+        // The two continuation requests finish A1's literals. Without a flush, A3 stays in the queue.
+        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("OK")) }
+        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("OK")) }
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK"))))) == [])
+
+        // A3 was never sent, so the server cannot complete it.
+        let error = #expect(throws: UnexpectedResponse.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A3", state: .ok(.init(text: "OK")))))
+        }
+        #expect(error?.kind == .commandCompletionWithUnknownTag(tag: "A3"))
+        #expect(stateMachine.state == .error)
+
+        // The real response arriving after the forged one cannot complete it either.
+        #expect(throws: UnexpectedResponse.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A3", state: .ok(.init(text: "OK")))))
+        }
+        #expect(stateMachine.state == .error)
+
+        // The connection has failed: the queued command is never flushed and its tag can't be reused.
+        #expect(try stateMachine.flush() == [])
+        #expect(throws: InvalidClientState.self) {
+            try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop)))
+        }
+        #expect(stateMachine.state == .error)
+    }
+
+    @Test(
+        "a tagged response while a literal is pending is unexpected for any queued command",
+        arguments: [
+            CommandStreamPart.tagged(.init(tag: "A2", command: .noop)),
+            .tagged(.init(tag: "A2", command: .idleStart)),
+            .tagged(.init(tag: "A2", command: .authenticate(mechanism: .gssAPI, initialResponse: nil))),
+            .append(.start(tag: "A2", appendingTo: .inbox)),
+        ]
+    )
+    func taggedResponseForQueuedCommandIsUnexpected(part: CommandStreamPart) throws {
+        var stateMachine = makeStateMachine()
+        // A1 holds the queue while it waits for its literal's continuation.
+        #expect(
+            try stateMachine.sendCommand(
+                .tagged(.init(tag: "A1", command: .login(username: "å", password: "pass")))
+            ) != nil
+        )
+        #expect(try stateMachine.sendCommand(part) == nil)
+        #expect(stateMachine.state != .error)
+
+        let error = #expect(throws: UnexpectedResponse.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(text: "OK")))))
+        }
+        #expect(error?.kind == .commandCompletionWithUnknownTag(tag: "A2"))
+        #expect(stateMachine.state == .error)
+    }
+
+    @Test("a tagged response for a command queued behind IDLE is unexpected")
+    func taggedResponseForQueuedCommandBehindIdleIsUnexpected() throws {
+        var stateMachine = makeStateMachine()
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) != nil)
+        // Held: IDLE awaits its `+`, so A2 hasn't been sent.
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) == nil)
+
+        let error = #expect(throws: UnexpectedResponse.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A2", state: .ok(.init(text: "OK")))))
+        }
+        #expect(error?.kind == .commandCompletionWithUnknownTag(tag: "A2"))
+        #expect(stateMachine.state == .error)
+    }
+
+    @Test("a queued tag stays in use until its command is sent and completed")
+    func queuedTagLifecycle() throws {
+        var stateMachine = makeStateMachine()
+        #expect(
+            try stateMachine.sendCommand(
+                .tagged(.init(tag: "A1", command: .login(username: "å", password: "pass")))
+            ) != nil
+        )
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))) == nil)
+
+        // Flushing marks A3 to go out once A1's literal is done; it still can't go out before `+`.
+        #expect(try stateMachine.flush() == [])
+
+        // The continuation sends A1's last chunk and then the flushed A3, in that order.
+        let action = try stateMachine.receiveContinuationRequest(.data("OK"))
+        #expect(
+            action
+                == .sendChunks([
+                    .init(bytes: "å \"pass\"\r\n", promise: nil, shouldSucceedPromise: true),
+                    .init(bytes: "A3 NOOP\r\n", promise: nil, shouldSucceedPromise: true),
+                ])
+        )
+
+        // A3 has been sent, so its tag stays in use until its response.
+        let duplicate = #expect(throws: DuplicateCommandTag.self) {
+            try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop)))
+        }
+        #expect(duplicate?.tag == "A3")
+
+        // Both sent commands can complete, in either order.
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A3", state: .ok(.init(text: "OK"))))) == [])
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK"))))) == [])
+
+        // A completed tag is free for reuse.
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop))) != nil)
+        #expect(try stateMachine.receiveResponse(.tagged(.init(tag: "A3", state: .ok(.init(text: "OK"))))) == [])
+    }
+
+    @Test("a tagged response for a command awaiting its literal is an error even with a queued command")
+    func taggedResponseForPendingLiteralWithQueuedCommandThrows() throws {
+        var stateMachine = makeStateMachine()
+        #expect(
+            try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .select(MailboxName("äÿ"), []))))
+                != nil
+        )
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop))) == nil)
+
+        // A1 is the only command the server has seen. The queued A2 must not hide that a tagged
+        // response for A1 can't arrive while A1's literal is still waiting to be sent.
+        let error = #expect(throws: UnexpectedResponse.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "Completed")))))
+        }
+        #expect(error?.kind == .taggedWhileExpectingContinuationRequest)
+        #expect(stateMachine.state == .error)
+    }
+
+    @Test("a tagged response for an APPEND that has been sent is still rejected as too early")
+    func taggedResponseForSentAppendIsStillRejected() throws {
+        var stateMachine = makeStateMachine()
+        #expect(try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox))) != nil)
+
+        let error = #expect(throws: UnexpectedResponse.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(text: "OK")))))
+        }
+        #expect(error?.kind == .appendNotWaitingForTaggedResponse)
+    }
+}
