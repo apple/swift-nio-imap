@@ -322,8 +322,8 @@ struct ClientStateMachine {
                 return try self.idleWasRejected()
             }
         case .authenticating(var authStateMachine):
-            try authStateMachine.receiveResponse(response)
-            self.state = .expectingNormalResponse
+            let finished = try authStateMachine.receiveResponse(response)
+            self.state = finished ? .expectingNormalResponse : .authenticating(authStateMachine)
         case .appending(var appendStateMachine):
             switch try appendStateMachine.receiveResponse(response) {
             case .doneAppending:

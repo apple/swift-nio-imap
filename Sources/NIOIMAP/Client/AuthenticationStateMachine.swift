@@ -35,12 +35,18 @@ extension ClientStateMachine {
 
         private(set) var state: State = .waitingForServer
 
-        mutating func receiveResponse(_ response: Response) throws {
+        /// - Returns: `true` if the response completes authentication, `false` if authentication
+        ///   is still in progress.
+        mutating func receiveResponse(_ response: Response) throws -> Bool {
             switch self.state {
             case .finished:
                 throw UnexpectedResponse(kind: .authenticationFinished)
             case .waitingForChallengeResponse:
-                throw UnexpectedResponse(kind: .authenticationWaitingForChallengeResponse)
+                // Untagged responses are allowed at any time during authentication, even
+                // between the server's challenge and the client's response.
+                guard case .untagged = response else {
+                    throw UnexpectedResponse(kind: .authenticationWaitingForChallengeResponse)
+                }
             case .waitingForServer:
                 break
             }
@@ -67,10 +73,12 @@ extension ClientStateMachine {
             case .fetch, .fatal, .idleStarted, .authenticationChallenge:
                 throw UnexpectedResponse(kind: .authentication)
             case .untagged:
-                // Ignore
-                break
+                // Untagged responses are allowed at any time during authentication and do not
+                // change the authentication state.
+                return false
             case .tagged:
                 self.state = .finished
+                return true
             }
         }
 

@@ -63,4 +63,37 @@ import Testing
             try stateMachine.receiveResponse(.authenticationChallenge("c2"))
         }
     }
+
+    @Test("untagged response while waiting for a challenge response is ignored")
+    func untaggedWhileWaitingForChallengeResponse() throws {
+        var stateMachine = ClientStateMachine.Authentication()
+        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("challenge1")) }
+        #expect(stateMachine.state == .waitingForChallengeResponse)
+
+        // Untagged responses are allowed at any time, including after a challenge
+        // and before the client has sent its response.
+        #expect(throws: Never.self) {
+            try stateMachine.receiveResponse(.untagged(.capabilityData([.imap4rev1])))
+        }
+        #expect(stateMachine.state == .waitingForChallengeResponse)
+
+        // The challenge can still be answered and authentication completed.
+        try stateMachine.sendCommand(.continuationResponse("response1"))
+        #expect(stateMachine.state == .waitingForServer)
+        #expect(throws: Never.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "OK")))))
+        }
+        #expect(stateMachine.state == .finished)
+    }
+
+    @Test("tagged response while waiting for a challenge response still throws")
+    func taggedWhileWaitingForChallengeResponseThrows() throws {
+        var stateMachine = ClientStateMachine.Authentication()
+        #expect(throws: Never.self) { try stateMachine.receiveContinuationRequest(.data("challenge1")) }
+
+        #expect(throws: UnexpectedResponse.self) {
+            try stateMachine.receiveResponse(.tagged(.init(tag: "A1", state: .ok(.init(code: nil, text: "OK")))))
+        }
+        #expect(stateMachine.state == .waitingForChallengeResponse)
+    }
 }
