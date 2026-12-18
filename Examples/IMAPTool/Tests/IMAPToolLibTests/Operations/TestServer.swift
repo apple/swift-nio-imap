@@ -542,7 +542,7 @@ extension IMAPConnection.Configuration {
     ) {
         self.init(
             endpoint: .unixDomainSocket(path: path.path),
-            useTLS: false,
+            tls: .disabled,
             logging: .logging
         )
     }

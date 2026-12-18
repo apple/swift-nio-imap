@@ -510,10 +510,10 @@ extension IMAPConnection {
         let initializer: @Sendable (Channel) -> EventLoopFuture<AsyncChannel> = { [logger] channel in
             channel.eventLoop.makeCompletedFuture {
                 var handlers: [ChannelHandler] = []
-                if configuration.useTLS {
+                if case .implicit(let tlsConfiguration) = configuration.tls {
                     handlers.append(
                         try NIOSSLClientHandler(
-                            context: NIOSSLContext(configuration: .clientDefault),
+                            context: NIOSSLContext(configuration: tlsConfiguration),
                             serverHostname: configuration.endpoint.hostname
                         )
                     )

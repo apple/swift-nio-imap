@@ -46,7 +46,7 @@ struct IMAPConnectionCompositionTests {
         IMAPConnection.Configuration(
             hostname: "127.0.0.1",
             port: 1,
-            useTLS: false,
+            tls: .disabled,
             logging: .noLogging
         )
     }

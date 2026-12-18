@@ -38,7 +38,7 @@ enum IMAPConnectionLifecycleTests {
         let configuration = IMAPConnection.Configuration(
             hostname: "127.0.0.1",
             port: server.port,
-            useTLS: false,
+            tls: .disabled,
             logging: .noLogging
         )
 
@@ -87,7 +87,7 @@ enum IMAPConnectionLifecycleTests {
         let configuration = IMAPConnection.Configuration(
             hostname: "127.0.0.1",
             port: 1,
-            useTLS: false,
+            tls: .disabled,
             logging: .noLogging
         )
 
@@ -132,7 +132,7 @@ enum IMAPConnectionLifecycleTests {
         let configuration = IMAPConnection.Configuration(
             hostname: "127.0.0.1",
             port: server.port,
-            useTLS: false,
+            tls: .disabled,
             logging: .noLogging
         )
 
@@ -189,7 +189,7 @@ enum IMAPConnectionLifecycleTests {
         let configuration = IMAPConnection.Configuration(
             hostname: "127.0.0.1",
             port: server.port,
-            useTLS: false,
+            tls: .disabled,
             logging: .noLogging
         )
 
@@ -246,7 +246,7 @@ enum IMAPConnectionLifecycleTests {
         let configuration = IMAPConnection.Configuration(
             hostname: "127.0.0.1",
             port: server.port,
-            useTLS: false,
+            tls: .disabled,
             logging: .noLogging
         )
 
@@ -300,7 +300,7 @@ enum IMAPConnectionLifecycleTests {
         let configuration = IMAPConnection.Configuration(
             hostname: "127.0.0.1",
             port: server.port,
-            useTLS: false,
+            tls: .disabled,
             logging: .noLogging
         )
 
@@ -366,7 +366,7 @@ enum IMAPConnectionLifecycleTests {
         let configuration = IMAPConnection.Configuration(
             hostname: "127.0.0.1",
             port: 1,
-            useTLS: false,
+            tls: .disabled,
             logging: .noLogging
         )
 
@@ -403,7 +403,7 @@ enum IMAPConnectionLifecycleTests {
             configuration: IMAPConnection.Configuration(
                 hostname: "127.0.0.1",
                 port: server.port,
-                useTLS: false,
+                tls: .disabled,
                 logging: .noLogging
             )
         )

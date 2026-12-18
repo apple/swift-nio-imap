@@ -16,10 +16,12 @@ import IMAPCommands
 let configuration = IMAPConnection.Configuration(
     hostname: "mail.example.com",
     port: 993,
-    useTLS: true,
+    tls: .implicit(IMAPConnection.Configuration.defaultTLSConfiguration),
     logging: .noLogging
 )
 ```
+
+``IMAPConnection/Configuration/TLS/implicit(_:)`` speaks TLS from the start, as on port 993, with the settings you give it. ``IMAPConnection/Configuration/defaultTLSConfiguration`` gives the platform's trust roots, full certificate verification, and TLS 1.3 or later. Start from it to make changes, for example to trust a private certificate authority. ``IMAPConnection/Configuration/TLS/disabled`` connects without TLS.
 
 ### Opening a connection and sending commands
 
@@ -99,7 +101,7 @@ Setting ``IMAPConnection/Configuration/logging`` to `logging` adds low-level tra
 let configuration = IMAPConnection.Configuration(
     hostname: "imap.example.com",
     port: 993,
-    useTLS: true,
+    tls: .implicit(IMAPConnection.Configuration.defaultTLSConfiguration),
     logging: .logging  // Traces every channel event at `.trace`.
 )
 ```
