@@ -1026,6 +1026,150 @@ struct IMAPClientHandlerTests {
         )
     }
 
+    /// When a handler below replies.
+    enum ReplyTrigger: CaseIterable, Sendable {
+        /// From inside the `write` of the line it answers.
+        case write
+        /// From inside the next `flush`, as a socket would.
+        case flush
+    }
+
+    /// Commands queued behind a literal must go out, and be flushed, in the order they were written
+    /// when each server reply arrives from inside the write or flush that prompted it — including a
+    /// command written in reaction to a tagged response that arrives mid-batch. See #555.
+    @Test(
+        "queued commands with re-entrant replies",
+        arguments: [
+            (a2: Command.create(.init("å"), []), a2OnWire: "A2 CREATE {2}\r\nå\r\n"),
+            (a2: Command.noop, a2OnWire: "A2 NOOP\r\n"),
+        ],
+        ReplyTrigger.allCases
+    )
+    func queuedCommandsWithReentrantReplies(a2: (Command, String), trigger: ReplyTrigger) {
+        let (a2, a2OnWire) = a2
+        var helper = Helper()
+        defer {
+            helper.check()
+        }
+
+        /// In place of the network, below the client handler. Once `isReplying`, answers from
+        /// inside `write` or `flush`: `+` to a literal header, `<tag> OK` to a completed command.
+        /// Assumes literal payloads contain no CRLF.
+        final class ReplyingServer: ChannelDuplexHandler {
+            typealias InboundIn = ByteBuffer
+            typealias InboundOut = ByteBuffer
+            typealias OutboundIn = ByteBuffer
+
+            let trigger: ReplyTrigger
+            var isReplying = false
+            var sent = ""
+            var flushed = ""
+            /// Written, but not yet split into lines.
+            var unparsed = ""
+            /// Tag of the command whose literal is being sent.
+            var openTag: Substring?
+
+            init(trigger: ReplyTrigger) {
+                self.trigger = trigger
+            }
+
+            func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+                let bytes = String(buffer: self.unwrapOutboundIn(data))
+                self.sent += bytes
+                self.unparsed += bytes
+                promise?.succeed()
+                guard self.trigger == .write else { return }
+                self.answerCompleteLines(context: context)
+            }
+
+            func flush(context: ChannelHandlerContext) {
+                self.flushed = self.sent
+                guard self.trigger == .flush else { return }
+                self.answerCompleteLines(context: context)
+            }
+
+            private func answerCompleteLines(context: ChannelHandlerContext) {
+                while let lineEnd = self.unparsed.firstIndex(of: "\r\n") {
+                    let line = self.unparsed[...lineEnd]
+                    self.unparsed.removeSubrange(...lineEnd)
+                    let tag = self.openTag ?? line.prefix { $0 != " " }
+                    let isLiteralHeader = line.hasSuffix("}\r\n")
+                    self.openTag = isLiteralHeader ? tag : nil
+                    guard self.isReplying else { continue }
+                    let reply = isLiteralHeader ? "+ \r\n" : "\(tag) OK done\r\n"
+                    context.fireChannelRead(self.wrapInboundOut(ByteBuffer(string: reply)))
+                }
+            }
+        }
+
+        /// Above the client handler: records tagged responses; on `A1 OK` writes `A4`.
+        final class Client: ChannelInboundHandler {
+            typealias InboundIn = Response
+            typealias OutboundOut = IMAPClientHandler.Message
+
+            let server: ReplyingServer
+            var taggedResponses: [Command.Tag] = []
+            var errors: [Error] = []
+            var reentrantWrite: EventLoopFuture<Void>?
+            /// What was on the wire when `A4` was written.
+            var sentBeforeReentrantWrite: String?
+
+            init(server: ReplyingServer) {
+                self.server = server
+            }
+
+            func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+                guard case .tagged(let response) = self.unwrapInboundIn(data) else { return }
+                self.taggedResponses.append(response.tag)
+                guard response.tag == "A1" else { return }
+                self.sentBeforeReentrantWrite = self.server.sent
+                self.reentrantWrite = context.writeAndFlush(
+                    self.wrapOutboundOut(.part(.tagged(.init(tag: "A4", command: .create(.init("å"), [])))))
+                )
+            }
+
+            func errorCaught(context: ChannelHandlerContext, error: Error) {
+                self.errors.append(error)
+            }
+        }
+
+        let server = ReplyingServer(trigger: trigger)
+        let client = Client(server: server)
+        #expect(throws: Never.self) {
+            try helper.channel.pipeline.syncOperations.addHandler(server, position: .first)
+            try helper.channel.pipeline.syncOperations.addHandler(client)
+        }
+
+        // With default options, a non-ASCII mailbox is sent as a literal, which needs a continuation.
+        let writes = [
+            helper.writeOutbound(.tagged(.init(tag: "A1", command: .create(.init("å"), []))), wait: false),
+            helper.writeOutbound(.tagged(.init(tag: "A2", command: a2)), wait: false),
+            helper.writeOutbound(.tagged(.init(tag: "A3", command: .noop)), wait: false),
+        ]
+        #expect(server.sent == "A1 CREATE {2}\r\n")
+
+        // This `+` sets off the cascade: every later reply arrives from inside a write.
+        server.isReplying = true
+        helper.writeInbound("+ \r\n")
+
+        #expect(client.errors.isEmpty, "\(client.errors)")
+        if trigger == .write {
+            // A4 was written before A2 reached the wire, so it has to go out after A3.
+            #expect(client.sentBeforeReentrantWrite == "A1 CREATE {2}\r\nå\r\n")
+        }
+        #expect(
+            server.sent == "A1 CREATE {2}\r\nå\r\n" + a2OnWire + "A3 NOOP\r\nA4 CREATE {2}\r\nå\r\n"
+        )
+        #expect(server.flushed == server.sent)
+        #expect(client.taggedResponses == ["A1", "A2", "A3", "A4"])
+        writes.forEach { helper.expectSucceeded($0) }
+        guard let reentrantWrite = client.reentrantWrite else {
+            Issue.record("A4 was never written")
+            return
+        }
+        helper.expectSucceeded(reentrantWrite)
+    }
+
     @available(macOS 15.0, iOS 18.0, tvOS 18.0, watchOS 11.0, *)
     @Test("write cascades promise failure")
     func writeCascadesPromiseFailure() {

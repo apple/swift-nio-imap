@@ -41,6 +41,23 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
 
     private var state: ClientStateMachine
 
+    /// Chunks the state machine handed out that are not yet written, oldest first.
+    ///
+    /// Writing a chunk can re-enter this handler: a handler below may reply from inside the write,
+    /// and the reply may release more chunks, or prompt a new command. Those must not overtake the
+    /// chunks still waiting here, so only the outermost call writes; nested calls append. See #555.
+    private var unwrittenChunks = CircularBuffer<OutgoingChunk>()
+    private var chunkWriting = ChunkWriting.idle
+
+    private enum ChunkWriting {
+        /// No call is writing chunks.
+        case idle
+        /// A call up the stack is writing chunks; nested calls only queue theirs.
+        case writing
+        /// As `writing`, and a flush is owed once the queued chunks are written.
+        case writingThenFlush
+    }
+
     public init(
         encodingOptions: EncodingOptions = .automatic,
         parserOptions: ResponseParser.Options = ResponseParser.Options(),
@@ -132,7 +149,7 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
             do {
                 switch try self.state.sendCommand(command, promise: promise) {
                 case .write(let chunk):
-                    self.writeChunk(chunk, context: context)
+                    self.writeInOrder(CollectionOfOne(chunk), then: .leaveUnflushed, context: context)
                 case .succeed(let promise):
                     promise?.succeed()
                 case nil:
@@ -148,12 +165,48 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
         }
     }
 
+    /// Writes chunks that a received response or continuation request released.
     private func writeChunks(_ chunks: [OutgoingChunk], context: ChannelHandlerContext) {
         guard chunks.count > 0 else { return }
-        chunks.forEach { chunk in
-            self.writeChunk(chunk, context: context)
+        // we wouldn't reach this point if we hadn't already flushed
+        self.writeInOrder(chunks, then: .flush, context: context)
+    }
+
+    private enum FlushMode {
+        case flush
+        case leaveUnflushed
+    }
+
+    /// Writes `chunks` after any that are still waiting, unless a call further up the stack is
+    /// already writing; that call then writes them, and flushes if asked to. See `unwrittenChunks`.
+    private func writeInOrder(
+        _ chunks: some Sequence<OutgoingChunk>,
+        then flushMode: FlushMode,
+        context: ChannelHandlerContext
+    ) {
+        self.unwrittenChunks.append(contentsOf: chunks)
+        switch (self.chunkWriting, flushMode) {
+        case (.writing, .flush):
+            self.chunkWriting = .writingThenFlush
+            return
+        case (.writing, .leaveUnflushed), (.writingThenFlush, _):
+            return
+        case (.idle, .flush):
+            self.chunkWriting = .writingThenFlush
+        case (.idle, .leaveUnflushed):
+            self.chunkWriting = .writing
         }
-        context.flush()  // we wouldn't reach this point if we hadn't already flushed
+        defer { self.chunkWriting = .idle }
+
+        // Flushing can re-enter too, so keep going until nothing is left.
+        while true {
+            while let chunk = self.unwrittenChunks.popFirst() {
+                self.writeChunk(chunk, context: context)
+            }
+            guard self.chunkWriting == .writingThenFlush else { return }
+            self.chunkWriting = .writing
+            context.flush()
+        }
     }
 
     private func writeChunk(_ chunk: OutgoingChunk, context: ChannelHandlerContext) {
@@ -207,14 +260,13 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
     }
 
     public func flush(context: ChannelHandlerContext) {
+        var chunks: [OutgoingChunk] = []
         do {
-            for chunk in try self.state.flush() {
-                self.writeChunk(chunk, context: context)
-            }
+            chunks = try self.state.flush()
         } catch {
             context.fireErrorCaught(error)
         }
-        context.flush()
+        self.writeInOrder(chunks, then: .flush, context: context)
     }
 }
 
