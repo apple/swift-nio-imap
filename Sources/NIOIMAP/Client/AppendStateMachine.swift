@@ -14,7 +14,7 @@
 
 import NIOIMAPCore
 
-extension ClientStateMachine {
+extension ClientSubstates {
     struct Append: Hashable {
         enum State: Hashable {
             // TODO: Find a better name than "started".
@@ -157,7 +157,7 @@ extension ClientStateMachine {
 
 // MARK: - Send
 
-extension ClientStateMachine.Append {
+extension ClientSubstates.Append {
     private mutating func sendCommand_startedState(_ command: AppendCommand) throws {
         switch command {
         case .start, .messageBytes, .endMessage, .catenateURL, .catenateData, .endCatenate:

@@ -36,6 +36,48 @@ extension TestUtilities {
 
 }
 
+// MARK: - Futures
+
+extension TestUtilities {
+    /// The outcome of `future`, or `nil` while it is pending.
+    ///
+    /// Never blocks: `EmbeddedEventLoop` completes futures synchronously, so `wait()` on a leaked promise
+    /// would block the whole run instead of failing the test.
+    static func outcome(of future: EventLoopFuture<Void>) -> Result<Void, any Error>? {
+        let outcome = NIOLoopBoundBox<Result<Void, any Error>?>(nil, eventLoop: future.eventLoop)
+        future.whenComplete { outcome.value = $0 }
+        return outcome.value
+    }
+
+    static func expectSucceeded(_ future: EventLoopFuture<Void>, sourceLocation: SourceLocation = #_sourceLocation) {
+        switch self.outcome(of: future) {
+        case .success:
+            break
+        case .failure(let error):
+            Issue.record(error, "Future failed", sourceLocation: sourceLocation)
+        case nil:
+            Issue.record("Future is still pending", sourceLocation: sourceLocation)
+        }
+    }
+
+    static func expectFailed<E: Error>(
+        _ future: EventLoopFuture<Void>,
+        with: E.Type,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        switch self.outcome(of: future) {
+        case .failure(let error as E):
+            _ = error
+        case .failure(let error):
+            Issue.record(error, "Future failed with the wrong error", sourceLocation: sourceLocation)
+        case .success:
+            Issue.record("Future succeeded", sourceLocation: sourceLocation)
+        case nil:
+            Issue.record("Future is still pending", sourceLocation: sourceLocation)
+        }
+    }
+}
+
 // Model fields that used to be `ByteBuffer` are now `[UInt8]`, and the test suite spells hundreds of
 // them as string literals. `IMAPBuffer` ships its own literal conformances; a byte array does not, so
 // this is the test-only stand-in for the retroactive `ByteBuffer` conformance it replaces.

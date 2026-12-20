@@ -69,7 +69,7 @@ struct ZeroCopyWriteTests {
             "the payload should be written as a slice of the caller's buffer, not a copy of it"
         )
         for future in [start, begin, sent] {
-            #expect(throws: Never.self) { try future.wait() }
+            TestUtilities.expectSucceeded(future)
         }
     }
 

@@ -118,6 +118,21 @@ if baselinePath == nil {
                 .plugin(name: "BenchmarkPlugin", package: "benchmark")
             ]
         ),
+        // `IMAPClientHandler` on an `EmbeddedChannel`: state machine, promises, and pipeline around the
+        // encoder and parser.
+        .executableTarget(
+            name: "IMAPHandler",
+            dependencies: [
+                "IMAPCorpus",
+                .product(name: "NIOIMAP", package: "swift-nio-imap"),
+                .product(name: "NIO", package: "swift-nio"),
+                .product(name: "Benchmark", package: "benchmark"),
+            ],
+            path: "Benchmarks/IMAPHandler",
+            plugins: [
+                .plugin(name: "BenchmarkPlugin", package: "benchmark")
+            ]
+        ),
     ]
 }
 
