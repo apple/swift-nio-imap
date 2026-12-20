@@ -58,6 +58,14 @@ extension ClientEncodingOptions {
         }
     }
 
+    /// Forgets everything learned from the server, for `.automatic` options.
+    ///
+    /// After `STARTTLS` capabilities learned over plaintext must not be trusted (RFC 3501 §6.2.1): an
+    /// attacker may have altered them, e.g. to turn on `LITERAL+`.
+    mutating func resetAutomaticOptions() {
+        automatic = CommandEncodingOptions()
+    }
+
     mutating func updateAutomaticOptions(
         capabilities: [Capability]
     ) {

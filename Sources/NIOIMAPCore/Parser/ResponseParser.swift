@@ -176,6 +176,28 @@ public struct ResponseParser: Parser, Sendable {
     /// Newline kind of the last successfully parsed response.
     private var lastResponseNewlineEnding: ParseInput.Newline?
 
+    /// Whether the last response parsed ended in a lone `CR`, rather than `CRLF` or `LF`.
+    ///
+    /// If nothing followed the `CR` in the buffer, an `LF` may still arrive; the next parse skips it.
+    @_spi(NIOIMAPInternal) public var lastResponseEndedInCR: Bool {
+        self.lastResponseNewlineEnding == .cr
+    }
+
+    /// Records that the `LF` completing a lone `CR` was consumed by the caller, so the next parse doesn't
+    /// skip a leading `LF` as the rest of that `CRLF`.
+    @_spi(NIOIMAPInternal) public mutating func lineFeedConsumedByCaller() {
+        guard self.lastResponseNewlineEnding == .cr else { return }
+        self.lastResponseNewlineEnding = .crlf
+    }
+
+    /// Whether the parser is between responses, rather than inside a `FETCH`.
+    ///
+    /// A tagged response also parses inside a `FETCH`, e.g. `* 1 FETCH (FLAGS (\Seen) A1 OK done`, and leaves
+    /// the parser there.
+    @_spi(NIOIMAPInternal) public var isBetweenResponses: Bool {
+        self.mode == .response(.fetchOrNormal)
+    }
+
     /// Creates a new `ResponseParser` with configuration options.
     ///
     /// - Parameter options: Configuration for buffer limits, size restrictions, and
