@@ -41,12 +41,25 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
 
     private var state: ClientStateMachine
 
+    /// Creates a client handler.
+    ///
+    /// - Parameters:
+    ///   - encodingOptions: How to encode commands.
+    ///   - parserOptions: How to parse responses. `maximumBufferSize` replaces its `bufferLimit`.
+    ///   - maximumBufferSize: The most unparsed bytes that may wait for a response to complete.
+    ///     Exceeding it fires `ByteToMessageDecoderError.PayloadTooLargeError`; every later read fails too.
+    ///     A `BODYSTRUCTURE` is exempt: the parser skips one longer than `parserOptions.bodyStructureSizeLimit`
+    ///     as it arrives and reports it as `.invalid`. One longer than twice `maximumBufferSize` fires an
+    ///     `IMAPDecoderError` whose `parserError` is ``ExceededMaximumBodyStructureSizeError``.
     public init(
         encodingOptions: EncodingOptions = .automatic,
         parserOptions: ResponseParser.Options = ResponseParser.Options(),
-        maximumBufferSize: Int = IMAPDefaults.lineLengthLimit
+        maximumBufferSize: Int = IMAPDefaults.responseLineLengthLimit
     ) {
         self.state = .init(encodingOptions: encodingOptions)
+        // One limit: the parser skips a long BODYSTRUCTURE before the processor would reject it.
+        var parserOptions = parserOptions
+        parserOptions.bufferLimit = maximumBufferSize
         self.decoder = IMAPInputProcessor(
             ResponseDecoder(
                 options: parserOptions
