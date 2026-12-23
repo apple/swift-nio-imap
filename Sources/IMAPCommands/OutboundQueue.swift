@@ -22,6 +22,8 @@ import Synchronization
 /// During an `APPEND` operation, all other writes are paused until the append completes.
 final class OutboundQueue: Sendable {
     fileprivate let state = Mutex(State.normal(CommandStreamPartQueue()))
+    /// What failed writes throw once closed, e.g. `serverSentBye`. `nil` maps the raw failure.
+    private let closeError = Mutex<IMAPConnection.Error?>(nil)
 
     init() {}
 
@@ -71,10 +73,19 @@ extension OutboundQueue {
 // MARK: - Close
 
 extension OutboundQueue {
-    func close() {
+    /// - Parameter error: What pending and later writes throw. The first one given sticks.
+    func close(failingWritesWith error: IMAPConnection.Error? = nil) {
+        // Set before failing writes, so they see it.
+        if let error {
+            closeError.withLock { $0 = $0 ?? error }
+        }
         state.withLock { state in
             state.close()
         }.run()
+    }
+
+    fileprivate func mapError(_ error: any Swift.Error) -> IMAPConnection.Error {
+        closeError.withLock { $0 } ?? IMAPConnection.Error(wrapping: error)
     }
 }
 
@@ -171,7 +182,7 @@ extension OutboundQueue {
         do {
             try await withCheckedThrowingContinuation(body)
         } catch {
-            throw IMAPConnection.Error(wrapping: error)
+            throw mapError(error)
         }
     }
 
@@ -380,7 +391,7 @@ extension OutboundQueue {
                 }
             }
         } catch {
-            throw IMAPConnection.Error(wrapping: error)
+            throw mapError(error)
         }
     }
 

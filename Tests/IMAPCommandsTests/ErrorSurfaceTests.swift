@@ -86,6 +86,7 @@ import Testing
             .unexpectedGreeting(.untagged(.id([:]))),
             .missingTaggedResponse,
             .unknownTag("A7"),
+            .serverSentBye(.init(text: "bye")),
         ]
 
         for error in errors {
@@ -98,6 +99,8 @@ import Testing
                 #expect(response == .untagged(.id([:])))
             case .unknownTag(let tag):
                 #expect(tag == "A7")
+            case .serverSentBye(let text):
+                #expect(text == .init(text: "bye"))
             }
         }
     }
@@ -106,6 +109,7 @@ import Testing
         #expect("\(IMAPConnection.Error.connectionClosed)" == "The connection was closed.")
         #expect("\(IMAPConnection.Error.unknownTag("A7"))".contains("A7"))
         #expect("\(IMAPConnection.Error.connectionFailed(TestFailure()))".contains("TestFailure"))
+        #expect("\(IMAPConnection.Error.serverSentBye(.init(text: "Autologout")))".contains("Autologout"))
     }
 
     /// Catching one case out of an untyped `throws` — the idiom the docs promise.

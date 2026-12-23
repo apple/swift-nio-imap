@@ -53,6 +53,13 @@ extension IMAPConnection {
         ///
         /// The associated value is the tag the server used.
         case unknownTag(String)
+
+        /// The server sent `BYE`, ending the session.
+        ///
+        /// Commands sent before `BYE` still get their tagged response if the server sends it, e.g.
+        /// `LOGOUT`. Commands sent after `BYE`, and those still pending when the connection closes,
+        /// fail with this error. The associated value is the `BYE`'s text.
+        case serverSentBye(ResponseText)
     }
 }
 
@@ -69,6 +76,8 @@ extension IMAPConnection.Error: CustomStringConvertible {
             "The command ended without a tagged response."
         case .unknownTag(let tag):
             "The server sent a response for the unknown tag '\(tag)'."
+        case .serverSentBye(let text):
+            "The server ended the session: \(text.text)"
         }
     }
 }

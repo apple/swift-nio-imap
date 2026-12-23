@@ -87,6 +87,10 @@ public final class IMAPConnection: Sendable {
     struct State: Sendable {
         var perCommandResponseStreams = PerCommandResponseStream()
         var greeting: GreetingState = .waiting([])
+        /// Set once connected, so the connection can close it after `BYE`.
+        var channel: (any Channel)?
+        /// Ends the session if commands sent before `BYE` don't complete in time.
+        var byeGraceTimer: Scheduled<Void>?
     }
 
     /// Creates an IMAP connection and runs the given closure.
@@ -198,12 +202,7 @@ public final class IMAPConnection: Sendable {
             state.perCommandResponseStreams.makeTagAndResponseStream()
         }.get()
 
-        try await outboundWriter.write(
-            TaggedCommand(
-                tag: Command.Tag(tag),
-                command: command
-            )
-        )
+        try await write(command, tag: tag)
 
         return try await withLogger(mergingMetadata: loggerMetadata(for: tag)) { _ in
             try await handler(tag, ResponseStream(underlying: responseStream))
@@ -234,12 +233,7 @@ public final class IMAPConnection: Sendable {
             state.perCommandResponseStreams.makeTagAndResponseStream()
         }.get()
 
-        try await outboundWriter.write(
-            TaggedCommand(
-                tag: Command.Tag(tag),
-                command: .idleStart
-            )
-        )
+        try await write(.idleStart, tag: tag)
 
         let result: Result
         do {
@@ -251,10 +245,10 @@ public final class IMAPConnection: Sendable {
             // that catches the error and keeps using the connection doesn't
             // leave the server stuck in IDLE. (If the connection is already
             // torn down, this write simply fails and we still rethrow.)
-            try? await outboundWriter.writeIdleDone()
+            try? await writeIdleDone(tag: tag)
             throw error
         }
-        try await outboundWriter.writeIdleDone()
+        try await writeIdleDone(tag: tag)
         return result
     }
 
@@ -280,15 +274,7 @@ public final class IMAPConnection: Sendable {
             state.perCommandResponseStreams.makeTagAndResponseStream()
         }.get()
 
-        try await outboundWriter.write(
-            TaggedCommand(
-                tag: Command.Tag(tag),
-                command: .authenticate(
-                    mechanism: mechanism,
-                    initialResponse: initialResponse
-                )
-            )
-        )
+        try await write(.authenticate(mechanism: mechanism, initialResponse: initialResponse), tag: tag)
 
         do {
             return try await withLogger(mergingMetadata: loggerMetadata(for: tag)) { _ in
@@ -303,7 +289,13 @@ public final class IMAPConnection: Sendable {
             // `*` cancellation cannot be expressed through a base64 continuation
             // response), so if the handler fails mid-challenge we close the connection
             // rather than leave it in a half-authenticated state that can't be reused.
-            close(reason: .failed(error))
+            // After `BYE` the session ends on its own; closing now would fail commands still
+            // awaiting their tagged response.
+            if isByeReceived {
+                dropResponseStream(for: tag)
+            } else {
+                close(reason: .failed(error))
+            }
             throw error
         }
     }
@@ -404,9 +396,17 @@ public final class IMAPConnection: Sendable {
                 }
             }
         } catch {
+            // After `BYE` the session ends on its own; closing now would fail commands still
+            // awaiting their tagged response.
             guard
                 !didCompleteCommand
             else { throw error }
+            guard
+                !isByeReceived
+            else {
+                dropResponseStream(for: tag)
+                throw error
+            }
             // The command was started but never finished. There is no way to abort it — sending
             // anything but the remaining append data would be a protocol violation — so the
             // connection is unusable.
@@ -544,9 +544,9 @@ extension IMAPConnection {
         logging: Configuration.Logging
     ) async throws {
         do {
-            try await makeChannel(
-                logging: logging
-            ).executeThenClose { inbound, outbound in
+            let asyncChannel = try await makeChannel(logging: logging)
+            state.withLock { $0.channel = asyncChannel.channel }
+            try await asyncChannel.executeThenClose { inbound, outbound in
                 let outboundWriter = self.outboundWriter
                 try await withThrowingTaskGroup(of: Void.self) { group in
                     group.addTask {
@@ -601,11 +601,18 @@ extension IMAPConnection {
                 throw Error.unexpectedGreeting(first)
             }
             didReceive(greeting: Greeting(status: s))
+            if case .bye(let text) = s {
+                didReceiveBye(text: text)
+            }
             // Loop through the remaining:
             while let response = try await iterator.next() {
                 switch response {
                 case .tagged(let tagged):
                     try commandDidComplete(response: tagged)
+                case .untagged(.conditionalState(.bye(let text))):
+                    // Handled first: handlers see `BYE` only once writes fail.
+                    didReceiveBye(text: text)
+                    didReceive(response: response)
                 default:
                     didReceive(response: response)
                 }
@@ -655,9 +662,41 @@ extension IMAPConnection {
 
     private func commandDidComplete(response: TaggedResponse) throws {
         logger.trace("Command did complete", metadata: ["imap.tag": "\(response.tag)"])
-        try state.withLock { state in
+        let byeText = try state.withLock { state in
             state.perCommandResponseStreams.popCompletedCommand(response: response)
         }.run()
+        guard let byeText else { return }
+        endSession(afterBye: byeText)
+    }
+
+    /// Writes a command, dropping its response stream if that fails.
+    private func write(_ command: Command, tag: Tag) async throws(Error) {
+        do {
+            try await outboundWriter.write(TaggedCommand(tag: Command.Tag(tag), command: command))
+        } catch {
+            dropResponseStream(for: tag)
+            throw error
+        }
+    }
+
+    /// Ends `IDLE`, dropping its response stream if that fails: no tagged response will follow.
+    private func writeIdleDone(tag: Tag) async throws(Error) {
+        do {
+            try await outboundWriter.writeIdleDone()
+        } catch {
+            dropResponseStream(for: tag)
+            throw error
+        }
+    }
+
+    /// Drops the stream of a command that won't get a tagged response, so that after `BYE` it
+    /// doesn't keep the session open until the grace period ends.
+    private func dropResponseStream(for tag: Tag) {
+        let byeText = state.withLock { state in
+            state.perCommandResponseStreams.removeResponseStream(for: tag)
+        }.run()
+        guard let byeText else { return }
+        endSession(afterBye: byeText)
     }
 
     private func didReceive(response: Response) {
@@ -762,17 +801,21 @@ extension IMAPConnection.ResponseStream {
 
 extension IMAPConnection.State {
     mutating func markAsClosed(reason: IMAPConnection.CloseReason) -> CloseAction {
+        defer { byeGraceTimer = nil }
         return CloseAction(
             perCommandResponseStreams: perCommandResponseStreams.markAsClosed(reason: reason),
-            greeting: greeting.markAsClosed(reason: reason)
+            greeting: greeting.markAsClosed(reason: reason),
+            byeGraceTimer: byeGraceTimer
         )
     }
 
     struct CloseAction {
         var perCommandResponseStreams: IMAPConnection.PerCommandResponseStream.CloseAction
         var greeting: GreetingState.StoreAction
+        var byeGraceTimer: Scheduled<Void>?
 
         func run(logger: Logger) {
+            byeGraceTimer?.cancel()
             perCommandResponseStreams.run(logger: logger)
             greeting.run()
         }
@@ -784,6 +827,8 @@ extension IMAPConnection.State {
 extension IMAPConnection {
     enum PerCommandResponseStream {
         case streams(Tag, [Tag: AsyncThrowingStream<Response, any Swift.Error>.Continuation])
+        /// The server sent `BYE`. New commands fail; these may still get their tagged response.
+        case byeReceived(ResponseText, [Tag: AsyncThrowingStream<Response, any Swift.Error>.Continuation])
         /// The connection is gone. Anything that interacts with it fails with this error.
         case connectionClosed(IMAPConnection.Error)
 
@@ -816,6 +861,9 @@ extension IMAPConnection.PerCommandResponseStream {
             self = .streams(nextTag, continuations)
             return .success((tag, stream))
 
+        case .byeReceived(let text, _):
+            return .failure(.serverSentBye(text))
+
         case .connectionClosed(let error):
             return .failure(error)
         }
@@ -823,7 +871,7 @@ extension IMAPConnection.PerCommandResponseStream {
 
     var allContinuations: [IMAPConnection.Tag: AsyncThrowingStream<Response, any Swift.Error>.Continuation].Values {
         switch self {
-        case .streams(_, let c): c.values
+        case .streams(_, let c), .byeReceived(_, let c): c.values
         case .connectionClosed: [:].values
         }
     }
@@ -838,7 +886,18 @@ extension IMAPConnection.PerCommandResponseStream {
                 let continuation = continuations.removeValue(forKey: tag)
             else { return .unknownTag(String(response.tag)) }
             self = .streams(nextTag, continuations)
-            return .finishContinuation(continuation, response)
+            return .finishContinuation(continuation, response, endingSessionAfterBye: nil)
+        case .byeReceived(let text, var continuations):
+            guard
+                let tag = IMAPConnection.Tag(response.tag),
+                let continuation = continuations.removeValue(forKey: tag)
+            else { return .unknownTag(String(response.tag)) }
+            self = .byeReceived(text, continuations)
+            return .finishContinuation(
+                continuation,
+                response,
+                endingSessionAfterBye: continuations.isEmpty ? text : nil
+            )
         case .connectionClosed:
             return .none
         }
@@ -847,19 +906,75 @@ extension IMAPConnection.PerCommandResponseStream {
     enum PopAction {
         case none
         case unknownTag(String)
-        case finishContinuation(AsyncThrowingStream<Response, any Swift.Error>.Continuation, TaggedResponse)
+        /// `endingSessionAfterBye` is set once the last command sent before `BYE` completes.
+        case finishContinuation(
+            AsyncThrowingStream<Response, any Swift.Error>.Continuation,
+            TaggedResponse,
+            endingSessionAfterBye: ResponseText?
+        )
 
-        func run() throws(IMAPConnection.Error) {
+        /// - Returns: The `BYE`'s text if the session should now end.
+        func run() throws(IMAPConnection.Error) -> ResponseText? {
             switch self {
             case .none:
-                break
+                return nil
             case .unknownTag(let tag):
                 throw .unknownTag(tag)
-            case .finishContinuation(let c, let response):
+            case .finishContinuation(let c, let response, let byeText):
                 c.yield(.tagged(response))
                 c.finish()
+                return byeText
             }
         }
+    }
+
+    /// Drops the stream of a command that won't get a tagged response.
+    mutating func removeResponseStream(for tag: IMAPConnection.Tag) -> RemoveAction {
+        switch self {
+        case .streams(let nextTag, var continuations):
+            guard let continuation = continuations.removeValue(forKey: tag) else { return .none }
+            self = .streams(nextTag, continuations)
+            return .finish(continuation, endingSessionAfterBye: nil)
+        case .byeReceived(let text, var continuations):
+            guard let continuation = continuations.removeValue(forKey: tag) else { return .none }
+            self = .byeReceived(text, continuations)
+            return .finish(continuation, endingSessionAfterBye: continuations.isEmpty ? text : nil)
+        case .connectionClosed:
+            return .none
+        }
+    }
+
+    enum RemoveAction {
+        case none
+        case finish(AsyncThrowingStream<Response, any Swift.Error>.Continuation, endingSessionAfterBye: ResponseText?)
+
+        /// - Returns: The `BYE`'s text if the session should now end.
+        func run() -> ResponseText? {
+            switch self {
+            case .none:
+                return nil
+            case .finish(let c, let byeText):
+                c.finish()
+                return byeText
+            }
+        }
+    }
+
+    /// Stops new commands. Returns whether commands sent before `BYE` still await a tagged response.
+    mutating func receiveBye(_ text: ResponseText) -> ByeAction {
+        switch self {
+        case .streams(_, let continuations):
+            self = .byeReceived(text, continuations)
+            return continuations.isEmpty ? .endSession : .awaitPendingCommands
+        case .byeReceived, .connectionClosed:
+            return .none
+        }
+    }
+
+    enum ByeAction {
+        case none
+        case awaitPendingCommands
+        case endSession
     }
 
     mutating func markAsClosed(reason: IMAPConnection.CloseReason) -> CloseAction {
@@ -868,6 +983,11 @@ extension IMAPConnection.PerCommandResponseStream {
         switch self {
         case .streams(_, let continuations):
             let error = reason.error ?? .connectionClosed
+            self = .connectionClosed(error)
+            return .finishContinuations(continuations, error)
+        case .byeReceived(let text, let continuations):
+            // `BYE` is why the session ended, whatever closed it.
+            let error = IMAPConnection.Error.serverSentBye(text)
             self = .connectionClosed(error)
             return .finishContinuations(continuations, error)
         case .connectionClosed:
@@ -1019,5 +1139,54 @@ extension IMAPConnection.State.GreetingState {
                 continuation.resume(throwing: error)
             }
         }
+    }
+}
+
+// MARK: - BYE
+
+/// `BYE` ends the session, but the server may keep the socket open, and `IMAPClientHandler`
+/// drops writes after `BYE`. So the connection ends the session itself:
+///
+/// ```
+/// BYE ──▶ fail new commands and writes
+///     ├─▶ nothing pending ───────────────────────────────┐
+///     └─▶ wait for tagged responses (e.g. LOGOUT's OK) ──┼─▶ close: pending commands
+///         └─▶ grace period ends ─────────────────────────┘   fail with `serverSentBye`
+/// ```
+extension IMAPConnection {
+    var isByeReceived: Bool {
+        state.withLock { state in
+            switch state.perCommandResponseStreams {
+            case .byeReceived: true
+            case .connectionClosed(.serverSentBye): true
+            case .streams, .connectionClosed: false
+            }
+        }
+    }
+
+    private func didReceiveBye(text: ResponseText) {
+        logger.debug("Server sent BYE", metadata: ["text": "\(text.text)"])
+        let gracePeriod = TimeAmount(configuration.byeGracePeriod)
+        let action = state.withLock { state in
+            let action = state.perCommandResponseStreams.receiveBye(text)
+            if case .awaitPendingCommands = action, let channel = state.channel {
+                state.byeGraceTimer = channel.eventLoop.scheduleTask(in: gracePeriod) { [self] in
+                    endSession(afterBye: text)
+                }
+            }
+            return action
+        }
+        // Fail writes before handlers see `BYE`: `IMAPClientHandler` would drop them silently.
+        outboundWriter.close(failingWritesWith: .serverSentBye(text))
+        guard case .endSession = action else { return }
+        endSession(afterBye: text)
+    }
+
+    /// Closes the connection after `BYE`. Commands still pending fail with `serverSentBye`.
+    private func endSession(afterBye text: ResponseText) {
+        logger.debug("Closing connection after BYE")
+        close(reason: .failed(Error.serverSentBye(text)))
+        let channel = state.withLock { $0.channel }
+        channel?.close(promise: nil)
     }
 }
