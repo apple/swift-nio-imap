@@ -41,6 +41,9 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
 
     private var state: ClientStateMachine
 
+    /// Promises of writes dropped on `BYE`, with the error to fail them with.
+    private typealias PromisesFailedByBye = [(EventLoopPromise<Void>, ServerSentBye)]
+
     public init(
         encodingOptions: EncodingOptions = .automatic,
         parserOptions: ResponseParser.Options = ResponseParser.Options(),
@@ -63,9 +66,18 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
 
     public func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let data = self.unwrapInboundIn(data)
+        // Writes BYE dropped fail only after every response of this read was forwarded, e.g.
+        // LOGOUT's tagged OK after the BYE: a failure callback may close the channel.
+        // Also if decoding fails part-way, e.g. on `+` after the BYE.
+        var failedByBye: PromisesFailedByBye = []
+        defer {
+            for (promise, error) in failedByBye {
+                promise.fail(error)
+            }
+        }
         do {
             try self.decoder.process(buffer: data) { response in
-                try self.handleResponseOrContinuationRequest(response, context: context)
+                try self.handleResponseOrContinuationRequest(response, failedByBye: &failedByBye, context: context)
             }
         } catch let error as UnexpectedResponse {
             error.activePromise?.fail(error)
@@ -81,6 +93,7 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
 
     private func handleResponseOrContinuationRequest(
         _ response: ResponseOrContinuationRequest,
+        failedByBye: inout PromisesFailedByBye,
         context: ChannelHandlerContext
     ) throws {
         switch response {
@@ -92,8 +105,15 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
             // Write what the response released before succeeding promises and forwarding the
             // response, so that anything written in reaction to those goes out after it.
             self.writeChunks(actions.compactMap(\.chunk), context: context)
-            for case .succeed(let promise) in actions {
-                promise?.succeed()
+            for action in actions {
+                switch action {
+                case .write:
+                    break
+                case .succeed(let promise):
+                    promise?.succeed()
+                case .failAfterBye(let promise, let error):
+                    failedByBye.append((promise, error))
+                }
             }
             context.fireChannelRead(self.wrapInboundOut(response))
             self.state.encodingOptions.updateAutomaticOptions(response: response)
@@ -138,6 +158,9 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
                 case nil:
                     break
                 }
+            } catch let error as ServerSentBye {
+                // Not a pipeline error: the server ended the session; responses are still read.
+                promise?.fail(error)
             } catch {
                 context.fireErrorCaught(error)
                 promise?.fail(error)
@@ -206,6 +229,7 @@ public final class IMAPClientHandler: ChannelDuplexHandler {
         }
     }
 
+    /// Also after `BYE`: writes passed to the channel before `BYE` still go out on the next flush.
     public func flush(context: ChannelHandlerContext) {
         do {
             for chunk in try self.state.flush() {

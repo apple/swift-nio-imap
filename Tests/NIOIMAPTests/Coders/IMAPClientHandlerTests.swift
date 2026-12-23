@@ -926,6 +926,167 @@ struct IMAPClientHandlerTests {
         }
     }
 
+    /// Who closes the channel while `* BYE` and `A1 OK` from one read are processed.
+    enum ByeCloser: CaseIterable, Sendable {
+        case nobody
+        /// The callback of a write that BYE fails.
+        case writeFailure
+        /// A handler reading the BYE.
+        case byeReader
+    }
+
+    @Test(
+        "BYE: responses of the same read are forwarded, then unsent writes fail in write order",
+        arguments: ByeCloser.allCases
+    )
+    func byeFailsUnsentWritesAfterForwarding(closer: ByeCloser) throws {
+        var helper = Helper()
+        let log = NIOLoopBoundBox<[String]>([], eventLoop: helper.channel.eventLoop)
+        try helper.channel.pipeline.syncOperations.addHandler(
+            ByeEventRecorder(log: log, onBye: closer == .byeReader ? .close : .keepOpen)
+        )
+
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .logout)))
+        helper.expectOutboundString("A1 LOGOUT\r\n")
+        // Pipelined behind LOGOUT: waits for +.
+        let login = helper.writeOutbound(
+            .tagged(.init(tag: "A2", command: .login(username: "å", password: "x"))),
+            wait: false
+        )
+        helper.expectOutboundString("A2 LOGIN {2}\r\n")
+        let flushed = helper.writeOutbound(.tagged(.init(tag: "A3", command: .noop)), wait: false)
+        let unflushed = helper.channel.write(IMAPClientHandler.Message.part(.tagged(.init(tag: "A4", command: .noop))))
+        let channel = helper.channel
+        for (name, future) in [("A2", login), ("A3", flushed), ("A4", unflushed)] {
+            future.whenFailure { error in
+                log.value.append("\(name) failed: \(error is ServerSentBye ? "BYE" : "\(error)")")
+                if closer == .writeFailure, name == "A2" {
+                    channel.close(promise: nil)
+                }
+            }
+        }
+
+        #expect(throws: Never.self) {
+            try helper.channel.writeInbound(helper.buffer(string: "* BYE logging out\r\nA1 OK LOGOUT completed\r\n"))
+        }
+
+        let closed = closer == .byeReader ? ["inactive"] : []
+        let closedByWrite = closer == .writeFailure ? ["inactive"] : []
+        #expect(
+            log.value
+                == ["BYE"] + closed + ["A1 OK", "A2 failed: BYE"] + closedByWrite + [
+                    "A3 failed: BYE", "A4 failed: BYE",
+                ]
+        )
+        #expect(helper.drainOutbound() == "")
+    }
+
+    /// What follows BYE in the same read and fails decoding or handling.
+    enum AfterBye: String, CaseIterable, Sendable {
+        case continuationRequest = "+ go\r\n"
+        case garbage = ")(\r\n"
+
+        /// The type of the error it causes.
+        var error: String {
+            switch self {
+            case .continuationRequest: "UnexpectedContinuationRequest"
+            case .garbage: "IMAPDecoderError"
+            }
+        }
+    }
+
+    @Test("BYE fails unsent writes even if the rest of the same read fails", arguments: AfterBye.allCases)
+    func byeFailsUnsentWritesWhenReadFails(after: AfterBye) throws {
+        var helper = Helper()
+        let log = NIOLoopBoundBox<[String]>([], eventLoop: helper.channel.eventLoop)
+        try helper.channel.pipeline.syncOperations.addHandler(ByeEventRecorder(log: log))
+
+        let login = helper.writeOutbound(
+            .tagged(.init(tag: "A1", command: .login(username: "å", password: "x"))),
+            wait: false
+        )
+        helper.expectOutboundString("A1 LOGIN {2}\r\n")
+        let noop = helper.writeOutbound(.tagged(.init(tag: "A2", command: .noop)), wait: false)
+        for (name, future) in [("A1", login), ("A2", noop)] {
+            future.whenFailure { error in
+                log.value.append("\(name) failed: \(error is ServerSentBye ? "BYE" : "\(error)")")
+            }
+        }
+
+        // The recorder swallows the error, so the write itself doesn't throw.
+        #expect(throws: Never.self) {
+            try helper.channel.writeInbound(helper.buffer(string: "* BYE x\r\n" + after.rawValue))
+        }
+
+        // As is: the error goes down the pipeline before the deferred failures.
+        #expect(log.value == ["BYE", "error: \(after.error)", "A1 failed: BYE", "A2 failed: BYE"])
+        #expect(helper.drainOutbound() == "")
+    }
+
+    @Test("BYE fails a DONE held for the IDLE confirmation; + after it is an error")
+    func byeFailsHeldDone() {
+        var helper = Helper()
+
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .idleStart)), wait: false)
+        helper.expectOutboundString("A1 IDLE\r\n")
+        let done = helper.writeOutbound(.idleDone, wait: false)
+
+        helper.writeInbound("* BYE shutting down\r\n")
+        helper.expectInbound(.untagged(.conditionalState(.bye(.init(code: nil, text: "shutting down")))))
+        guard case .failure(let error) = helper.outcome(of: done) else {
+            Issue.record("DONE should fail, not \(String(describing: helper.outcome(of: done)))")
+            return
+        }
+        #expect(error is ServerSentBye)
+
+        let continuationError = #expect(throws: UnexpectedContinuationRequest.self) {
+            try helper.channel.writeInbound(helper.buffer(string: "+ idling\r\n"))
+        }
+        #expect(continuationError?.kind == .afterBye)
+        #expect(helper.drainOutbound() == "")
+    }
+
+    @Test(
+        "a write after BYE fails with ServerSentBye, without an error in the pipeline",
+        arguments: [CommandStreamPart.idleDone, .tagged(.init(tag: "A2", command: .noop))]
+    )
+    func writeAfterByeFails(part: CommandStreamPart) {
+        var helper = Helper()
+        defer { helper.check() }
+
+        helper.writeOutbound(.tagged(.init(tag: "A1", command: .idleStart)))
+        helper.expectOutboundString("A1 IDLE\r\n")
+        helper.writeInbound("+ idling\r\n")
+        helper.expectInbound(.idleStarted)
+        helper.writeInbound("* BYE shutting down\r\n")
+        helper.expectInbound(.untagged(.conditionalState(.bye(.init(code: nil, text: "shutting down")))))
+
+        let write = helper.channel.writeAndFlush(IMAPClientHandler.Message.part(part))
+        #expect(throws: Never.self) { try helper.channel.throwIfErrorCaught() }
+        guard case .failure(let error) = helper.outcome(of: write) else {
+            Issue.record("Write should fail, not \(String(describing: helper.outcome(of: write)))")
+            return
+        }
+        #expect(error as? ServerSentBye == ServerSentBye(text: .init(code: nil, text: "shutting down")))
+        helper.expectNoOutboundString()
+    }
+
+    /// The state machine handed the bytes to the channel before BYE; the handler doesn't take them back.
+    @Test("a write handed to the channel before BYE goes out when flushed after it")
+    func writeBeforeByeGoesOutOnFlush() {
+        var helper = Helper()
+        defer { helper.check() }
+
+        let noop = helper.channel.write(IMAPClientHandler.Message.part(.tagged(.init(tag: "A1", command: .noop))))
+        helper.writeInbound("* BYE shutting down\r\n")
+        helper.expectInbound(.untagged(.conditionalState(.bye(.init(code: nil, text: "shutting down")))))
+        helper.expectNoOutboundString()
+
+        helper.channel.flush()
+        helper.expectOutboundString("A1 NOOP\r\n")
+        helper.expectSucceeded(noop)
+    }
+
     @Test("promises are failed on channel close")
     func promisesAreFailedOnChannelClose() {
         var helper = Helper()
@@ -1708,5 +1869,50 @@ extension IMAPClientHandlerTests.Helper {
         var buffer = self.channel.allocator.buffer(capacity: string.utf8.count)
         buffer.writeString(string)
         return buffer
+    }
+}
+
+/// Logs what reaches the end of the pipeline; optionally closes the channel on BYE.
+private final class ByeEventRecorder: ChannelInboundHandler {
+    typealias InboundIn = Response
+
+    /// What to do when reading BYE.
+    enum ByeReaction {
+        case keepOpen
+        case close
+    }
+
+    let log: NIOLoopBoundBox<[String]>
+    let onBye: ByeReaction
+
+    init(log: NIOLoopBoundBox<[String]>, onBye: ByeReaction = .keepOpen) {
+        self.log = log
+        self.onBye = onBye
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        switch self.unwrapInboundIn(data) {
+        case .untagged(.conditionalState(.bye)):
+            self.log.value.append("BYE")
+            if self.onBye == .close {
+                context.close(promise: nil)
+            }
+        case .tagged(let tagged):
+            guard case .ok = tagged.state else {
+                self.log.value.append("\(tagged.tag) not OK")
+                return
+            }
+            self.log.value.append("\(tagged.tag) OK")
+        default:
+            self.log.value.append("other")
+        }
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: any Error) {
+        self.log.value.append("error: \(type(of: error))")
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.log.value.append("inactive")
     }
 }
