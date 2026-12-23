@@ -30,7 +30,7 @@ enum IMAPConnectionIdleTests {
     @Test(.timeLimit(.minutes(3)))
     static func rejectedIdleLeavesConnectionUsable() async throws {
         let (server, transcript) = try await LoopbackServer.scripted { line in
-            switch Self.tagAndCommand(line) {
+            switch tagAndCommand(line) {
             case (let tag?, "IDLE"): ["\(tag) NO IDLE not permitted"]
             case (let tag?, "NOOP"): ["\(tag) OK NOOP completed"]
             default: []
@@ -83,7 +83,7 @@ enum IMAPConnectionIdleTests {
     static func doneWaitsForIdleConfirmation() async throws {
         let idleTag = LockedBox<String?>(nil)
         let (server, transcript) = try await LoopbackServer.scripted(replyDelay: .milliseconds(100)) { line in
-            switch Self.tagAndCommand(line) {
+            switch tagAndCommand(line) {
             case (let tag?, "IDLE"):
                 idleTag.withLock { $0 = tag }
                 return ["+ idling"]
@@ -127,18 +127,5 @@ enum IMAPConnectionIdleTests {
         let confirmed = try #require(lines.firstIndex(of: "S: + idling"))
         let done = try #require(lines.firstIndex(of: "C: DONE"))
         #expect(confirmed < done)
-    }
-
-    /// Splits `A1 NOOP` into `("A1", "NOOP")`, and `DONE` into `(nil, "DONE")`.
-    private static func tagAndCommand(_ line: String) -> (tag: String?, command: String) {
-        let words = line.split(separator: " ", maxSplits: 1).map(String.init)
-        guard words.count == 2 else { return (nil, line) }
-        return (words[0], words[1])
-    }
-}
-
-extension IMAPConnection.Configuration {
-    fileprivate static func loopback(port: UInt16) -> Self {
-        IMAPConnection.Configuration(hostname: "127.0.0.1", port: port, tls: .disabled, logging: .noLogging)
     }
 }

@@ -1021,3 +1021,10 @@ extension IMAPConnection.State.GreetingState {
         }
     }
 }
+
+// MARK: - BYE
+
+extension IMAPConnection {
+    /// Long enough for the tagged response that follows `BYE`, e.g. `LOGOUT`'s `OK`.
+    static let defaultByeGracePeriod: TimeAmount = .seconds(5)
+}

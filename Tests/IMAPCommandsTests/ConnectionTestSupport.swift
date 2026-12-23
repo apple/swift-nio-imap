@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+@testable import IMAPCommands
 import Logging
 import NIO
 import NIOIMAP
@@ -378,5 +379,20 @@ struct RecordingLogHandler: LogHandler {
         recorder.append(
             LogRecorder.Record(level: event.level, message: "\(event.message)", metadata: merged)
         )
+    }
+}
+
+// MARK: - Scripted server helpers
+
+/// Splits `A1 NOOP` into `("A1", "NOOP")`, and `DONE` into `(nil, "DONE")`.
+func tagAndCommand(_ line: String) -> (tag: String?, command: String) {
+    let words = line.split(separator: " ", maxSplits: 1).map(String.init)
+    guard words.count == 2 else { return (nil, line) }
+    return (words[0], words[1])
+}
+
+extension IMAPConnection.Configuration {
+    static func loopback(port: UInt16) -> Self {
+        IMAPConnection.Configuration(hostname: "127.0.0.1", port: port, tls: .disabled, logging: .noLogging)
     }
 }

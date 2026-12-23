@@ -17,6 +17,7 @@ import FoundationEssentials
 #else
 import Foundation
 #endif
+import NIOCore
 import NIOIMAP
 import NIOSSL
 
@@ -74,6 +75,10 @@ extension IMAPConnection {
         /// independent of the connection's own lifecycle diagnostics, which are always emitted to
         /// the task-local logger at `.debug` and `.trace`.
         public var logging: Logging
+
+        /// How long commands sent before `BYE` may wait for their tagged response before the
+        /// connection closes.
+        var byeGracePeriod: TimeAmount = IMAPConnection.defaultByeGracePeriod
 
         public init(
             endpoint: Endpoint,
