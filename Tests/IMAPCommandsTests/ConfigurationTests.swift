@@ -98,4 +98,18 @@ private enum ConfigurationTests {
             try IMAPConnection.Configuration(serverText: text, logging: .noLogging)
         }
     }
+
+    @Test
+    static func byeGracePeriodDefaultsToFiveSeconds() throws {
+        let parsed = try IMAPConnection.Configuration(serverText: "mail.example.com", logging: .noLogging)
+        #expect(parsed.byeGracePeriod == .seconds(5))
+        let custom = IMAPConnection.Configuration(
+            hostname: "mail.example.com",
+            port: 993,
+            tls: .disabled,
+            logging: .noLogging,
+            byeGracePeriod: .seconds(1)
+        )
+        #expect(custom.byeGracePeriod == .seconds(1))
+    }
 }

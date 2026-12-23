@@ -17,7 +17,6 @@ import FoundationEssentials
 #else
 import Foundation
 #endif
-import NIOCore
 import NIOIMAP
 import NIOSSL
 
@@ -76,18 +75,27 @@ extension IMAPConnection {
         /// the task-local logger at `.debug` and `.trace`.
         public var logging: Logging
 
-        /// How long commands sent before `BYE` may wait for their tagged response before the
-        /// connection closes.
-        var byeGracePeriod: TimeAmount = IMAPConnection.defaultByeGracePeriod
+        /// How long commands sent before the server's `BYE` may wait for their tagged response.
+        ///
+        /// `BYE` ends the session. Commands already sent can still complete, e.g. `LOGOUT`, whose
+        /// tagged `OK` follows `BYE`. The connection closes once none are pending, or when this
+        /// period ends; commands still pending then fail with
+        /// ``IMAPConnection/Error/serverSentBye(_:)``.
+        public var byeGracePeriod: Duration
+
+        /// The ``byeGracePeriod`` used unless another is given: 5 seconds.
+        public static var defaultByeGracePeriod: Duration { .seconds(5) }
 
         public init(
             endpoint: Endpoint,
             tls: TLS,
-            logging: Logging
+            logging: Logging,
+            byeGracePeriod: Duration = defaultByeGracePeriod
         ) {
             self.endpoint = endpoint
             self.tls = tls
             self.logging = logging
+            self.byeGracePeriod = byeGracePeriod
         }
     }
 }
@@ -111,12 +119,14 @@ extension IMAPConnection.Configuration {
         hostname: String,
         port: UInt16,
         tls: TLS,
-        logging: Logging
+        logging: Logging,
+        byeGracePeriod: Duration = defaultByeGracePeriod
     ) {
         self.init(
             endpoint: .hostname(hostname, port: port),
             tls: tls,
-            logging: logging
+            logging: logging,
+            byeGracePeriod: byeGracePeriod
         )
     }
 }

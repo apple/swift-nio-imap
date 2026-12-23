@@ -164,16 +164,31 @@ final class LoopbackServer {
     ///
     /// Both directions are recorded in `transcript`, in wire order, e.g.
     /// `["C: A1 NOOP", "S: A1 OK done"]`.
+    ///
+    /// A reply of ``closeConnection`` closes the connection instead of sending a line.
+    /// `clientDidClose`, if given, becomes `true` once the connection closes.
     static func scripted(
+        greeting: String = defaultScriptedGreeting,
         replyDelay: TimeAmount = .zero,
+        clientDidClose: LockedBox<Bool>? = nil,
         _ respond: @escaping @Sendable (_ line: String) -> [String]
     ) async throws -> (server: LoopbackServer, transcript: LockedBox<[String]>) {
         let transcript = LockedBox<[String]>([])
         let server = try await start {
-            ScriptedHandler(replyDelay: replyDelay, transcript: transcript, respond: respond)
+            ScriptedHandler(
+                greeting: greeting,
+                replyDelay: replyDelay,
+                transcript: transcript,
+                clientDidClose: clientDidClose,
+                respond: respond
+            )
         }
         return (server, transcript)
     }
+
+    static let defaultScriptedGreeting = "* OK [CAPABILITY IMAP4rev1 IDLE] Loopback test server ready"
+    /// A scripted reply that closes the connection.
+    static let closeConnection = "<close>"
 
     private static func start(
         tls: TLSConfiguration? = nil,
@@ -248,23 +263,36 @@ private final class ScriptedHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
     typealias OutboundOut = ByteBuffer
 
+    private let greeting: String
     private let replyDelay: TimeAmount
     private let transcript: LockedBox<[String]>
+    private let clientDidClose: LockedBox<Bool>?
     private let respond: @Sendable (String) -> [String]
     /// Bytes of a line the client has not finished sending yet.
     private var partialLine = ""
 
-    init(replyDelay: TimeAmount, transcript: LockedBox<[String]>, respond: @escaping @Sendable (String) -> [String]) {
+    init(
+        greeting: String,
+        replyDelay: TimeAmount,
+        transcript: LockedBox<[String]>,
+        clientDidClose: LockedBox<Bool>?,
+        respond: @escaping @Sendable (String) -> [String]
+    ) {
+        self.greeting = greeting
         self.replyDelay = replyDelay
         self.transcript = transcript
+        self.clientDidClose = clientDidClose
         self.respond = respond
     }
 
     func channelActive(context: ChannelHandlerContext) {
-        var buffer = context.channel.allocator.buffer(capacity: 64)
-        buffer.writeString("* OK [CAPABILITY IMAP4rev1 IDLE] Loopback test server ready\r\n")
-        context.writeAndFlush(self.wrapOutboundOut(buffer), promise: nil)
+        context.writeAndFlush(self.wrapOutboundOut(ByteBuffer(string: greeting + "\r\n")), promise: nil)
         context.fireChannelActive()
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        clientDidClose?.withLock { $0 = true }
+        context.fireChannelInactive()
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -283,6 +311,11 @@ private final class ScriptedHandler: ChannelInboundHandler {
         let channel = context.channel
         context.eventLoop.scheduleTask(in: self.replyDelay) {
             for line in lines {
+                guard line != LoopbackServer.closeConnection else {
+                    channel.flush()
+                    channel.close(promise: nil)
+                    return
+                }
                 transcript.withLock { $0.append("S: \(line)") }
                 channel.write(ByteBuffer(string: line + "\r\n"), promise: nil)
             }
@@ -394,5 +427,12 @@ func tagAndCommand(_ line: String) -> (tag: String?, command: String) {
 extension IMAPConnection.Configuration {
     static func loopback(port: UInt16) -> Self {
         IMAPConnection.Configuration(hostname: "127.0.0.1", port: port, tls: .disabled, logging: .noLogging)
+    }
+}
+
+/// Suspends until `condition` holds, polling. Pair with `finishesWithoutStalling` to bound it.
+func waitUntil(_ condition: () -> Bool) async {
+    while !condition(), !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(10))
     }
 }
