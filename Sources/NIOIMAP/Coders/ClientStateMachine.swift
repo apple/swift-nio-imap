@@ -54,6 +54,21 @@ public struct UnexpectedResponse: Error {
     }
 }
 
+/// The server sent `BYE`, so the client writes nothing more (RFC 3501 §7.1.5).
+///
+/// `IMAPClientHandler` fails a write with this error if, when `BYE` arrived, it was waiting for `+`
+/// or queued behind a write that was, or if it was written after `BYE`. Writes already passed to the
+/// channel before `BYE` still go out on the next flush. Responses are still forwarded, e.g. the
+/// tagged `OK` for `LOGOUT`.
+public struct ServerSentBye: Error, Hashable, Sendable {
+    /// The text of the server's `BYE`, e.g. `Autologout; idle for too long`.
+    public var text: ResponseText
+
+    public init(text: ResponseText) {
+        self.text = text
+    }
+}
+
 public struct UnexpectedChunk: Error {
     public init() {}
 }
@@ -74,6 +89,8 @@ public struct UnexpectedContinuationRequest: Error {
         case authentication
         case idle
         case normal
+        /// The server already sent `BYE`.
+        case afterBye
     }
 }
 
@@ -135,6 +152,36 @@ enum OutboundAction: Equatable {
         case (.succeed(let lhs), .succeed(let rhs)):
             lhs?.futureResult === rhs?.futureResult
         case (.write, _), (.succeed, _):
+            false
+        }
+    }
+
+    /// The chunk to write, or `nil` if this is not a write.
+    var chunk: OutgoingChunk? {
+        guard case .write(let chunk) = self else { return nil }
+        return chunk
+    }
+}
+
+/// What the handler does after a response: like ``OutboundAction``, plus failing parts dropped on `BYE`.
+enum ResponseAction: Equatable {
+    /// Write the chunk, e.g. a command queued behind a `DONE` for a rejected `IDLE`.
+    case write(OutgoingChunk)
+    /// Succeed the promise without writing anything, e.g. a held `DONE` for a rejected `IDLE`.
+    case succeed(EventLoopPromise<Void>?)
+    /// Fail the promise of a part that won't be written because the server sent `BYE`. The handler
+    /// does so once it forwarded the responses read with the `BYE`.
+    case failAfterBye(EventLoopPromise<Void>, ServerSentBye)
+
+    static func == (lhs: ResponseAction, rhs: ResponseAction) -> Bool {
+        switch (lhs, rhs) {
+        case (.write(let lhs), .write(let rhs)):
+            lhs == rhs
+        case (.succeed(let lhs), .succeed(let rhs)):
+            lhs?.futureResult === rhs?.futureResult
+        case (.failAfterBye(let lhsPromise, let lhsError), .failAfterBye(let rhsPromise, let rhsError)):
+            lhsPromise.futureResult === rhsPromise.futureResult && lhsError == rhsError
+        case (.write, _), (.succeed, _), (.failAfterBye, _):
             false
         }
     }
@@ -243,6 +290,12 @@ struct ClientStateMachine {
         /// before sending another chunk.
         case expectingLiteralContinuationRequest(ActiveEncodeContext)
 
+        /// The server sent `BYE` (RFC 3501 §7.1.5), with this text. Responses are still accepted,
+        /// e.g. LOGOUT's tagged OK, but nothing more is written: parts written later fail with
+        /// ``ServerSentBye``. Not left on `channelInactive()`, so that responses read with the `BYE`
+        /// are still accepted if a callback closes the channel.
+        case byeReceived(ResponseText)
+
         /// An error has occurred and the connection should
         /// now be closed.
         case error
@@ -287,6 +340,9 @@ struct ClientStateMachine {
             return try self.receiveContinuationRequest_authenticating(request: req)
         case .idle:
             return try self.receiveContinuationRequest_idle(request: req)
+        case .byeReceived:
+            // The server won't read what `+` asks for.
+            throw UnexpectedContinuationRequest(kind: .afterBye)
         case .expectingNormalResponse, .idleRejected, .error:
             throw UnexpectedContinuationRequest(kind: .normal)
         }
@@ -295,7 +351,7 @@ struct ClientStateMachine {
     /// Tells the state machine that some response has been received. Returns what to do for the
     /// command parts the response released, e.g. those queued behind a `DONE` for an IDLE the
     /// server rejected.
-    mutating func receiveResponse(_ response: Response) throws -> [OutboundAction] {
+    mutating func receiveResponse(_ response: Response) throws -> [ResponseAction] {
         do {
             return try self._receiveResponse(response)
         } catch {
@@ -304,7 +360,7 @@ struct ClientStateMachine {
         }
     }
 
-    mutating func _receiveResponse(_ response: Response) throws -> [OutboundAction] {
+    mutating func _receiveResponse(_ response: Response) throws -> [ResponseAction] {
         if let tag = response.tag {
             guard self.activeCommandTags.remove(tag) != nil else {
                 throw UnexpectedResponse(
@@ -313,7 +369,18 @@ struct ClientStateMachine {
             }
         }
 
+        // Checked before the substates: BYE ends any flow, e.g. an IDLE awaiting its `+`.
+        if let byeText = response.byeText, self.state != .error {
+            let error = ServerSentBye(text: byeText)
+            let promises = self.dropUnsentParts()
+            self.state = .byeReceived(byeText)
+            return promises.map { .failAfterBye($0, error) }
+        }
+
         switch self.state {
+        case .byeReceived:
+            // Nothing is sent anymore, so there's nothing to check the response against.
+            break
         case .idle(let idleStateMachine):
             switch try idleStateMachine.receiveResponse(response) {
             case .continueIdling:
@@ -377,8 +444,8 @@ struct ClientStateMachine {
                     }
                 }
             case .fatal:
-                // if the server has sent a fatal then we shouldn't be able to do anything else
-                self.state = .error
+                // Handled as BYE above.
+                break
             case .authenticationChallenge:
                 // We should be in a substate
                 throw UnexpectedResponse(
@@ -400,9 +467,10 @@ struct ClientStateMachine {
         _ command: CommandStreamPart,
         promise: EventLoopPromise<Void>? = nil
     ) throws -> OutboundAction? {
-        guard
-            self.state != .error
-        else { throw InvalidClientState() }
+        if case .byeReceived(let byeText) = self.state {
+            throw ServerSentBye(text: byeText)
+        }
+        guard self.acceptsCommands else { throw InvalidClientState() }
 
         // The server rejected the IDLE this DONE would end, so there's nothing to write.
         if self.state == .idleRejected, command == .idleDone {
@@ -438,7 +506,7 @@ struct ClientStateMachine {
     /// they were flushed, e.g. a `DONE` written before the server's `+`, but flushed after it.
     mutating func flush() throws -> [OutgoingChunk] {
         self.queuedCommands.mark()
-        guard self.state != .error, !self.isWaitingForContinuationRequest, !self.queuedCommands.isEmpty else {
+        guard self.acceptsCommands, !self.isWaitingForContinuationRequest, !self.queuedCommands.isEmpty else {
             return []
         }
         do {
@@ -453,26 +521,49 @@ struct ClientStateMachine {
     /// Returns all of the promises for the writes that have not yet completed.
     /// These should probably be failed.
     mutating func channelInactive() -> [EventLoopPromise<Void>] {
-        var activeEncodeContext: ActiveEncodeContext?
-        switch self.state {
-        case .expectingNormalResponse, .idleRejected, .error, .appending, .authenticating, .idle:
-            break
-        case .expectingLiteralContinuationRequest(let _activeEncodeContext),
-            .appendingLiteral(_, let _activeEncodeContext):
-            activeEncodeContext = _activeEncodeContext
+        let promises = self.dropUnsentParts()
+        // Nothing else is sent. After BYE, nothing is sent anyway, and responses still in the read
+        // buffer, e.g. LOGOUT's tagged OK, are still accepted.
+        if case .byeReceived = self.state {
+            return promises
         }
-
-        // we don't care what state we were in, all we want is
-        // to move to the error state so that nothing else is sent
         self.state = .error
-
-        var promises: [EventLoopPromise<Void>] = []
-        if let promise = activeEncodeContext?.drop() {
-            promises.append(promise)
-        }
-
-        promises.append(contentsOf: self.queuedCommands.compactMap(\.1))
         return promises
+    }
+
+    /// Drops the part waiting for `+`, and every queued part, and returns their promises in write
+    /// order. Queued parts were never sent, so their tags are released; the part waiting for `+` was
+    /// partly sent, so the server may still answer it. The caller sets the next state.
+    private mutating func dropUnsentParts() -> [EventLoopPromise<Void>] {
+        var promises: [EventLoopPromise<Void>] = []
+        switch self.state {
+        case .expectingLiteralContinuationRequest(var context), .appendingLiteral(_, var context):
+            if let promise = context.drop() {
+                promises.append(promise)
+            }
+        case .expectingNormalResponse, .idleRejected, .error, .appending, .authenticating, .idle, .byeReceived:
+            break
+        }
+        while let (part, promise) = self.queuedCommands.popFirst() {
+            if let tag = part.tag {
+                self.activeCommandTags.remove(tag)
+            }
+            if let promise {
+                promises.append(promise)
+            }
+        }
+        return promises
+    }
+
+    /// Whether commands may still be sent: not after an error, nor after the server said `BYE`.
+    private var acceptsCommands: Bool {
+        switch self.state {
+        case .error, .byeReceived:
+            false
+        case .expectingNormalResponse, .idle, .idleRejected, .authenticating, .appending, .appendingLiteral,
+            .expectingLiteralContinuationRequest:
+            true
+        }
     }
 }
 
@@ -562,8 +653,8 @@ extension ClientStateMachine {
 
     /// The server rejected IDLE, so a `DONE` for it has nothing to end: drop a held one, and send
     /// what was queued behind it.
-    private mutating func idleWasRejected() throws -> [OutboundAction] {
-        var actions: [OutboundAction] = []
+    private mutating func idleWasRejected() throws -> [ResponseAction] {
+        var actions: [ResponseAction] = []
         if self.queuedCommands.first?.0 == .idleDone {
             let (_, promise) = self.queuedCommands.popFirst()!
             actions.append(.succeed(promise))
@@ -572,7 +663,7 @@ extension ClientStateMachine {
             self.state = .idleRejected
         }
         // Promises dequeued before a throw are never completed; see #858.
-        return try actions + self.extractSendableChunks().chunks.map(OutboundAction.write)
+        return try actions + self.extractSendableChunks().chunks.map(ResponseAction.write)
     }
 }
 
@@ -724,13 +815,13 @@ extension ClientStateMachine {
             sub.isWaitingForContinuationRequest
         case .expectingLiteralContinuationRequest:
             true
-        case .expectingNormalResponse, .idleRejected, .authenticating, .error:
+        case .expectingNormalResponse, .idleRejected, .authenticating, .byeReceived, .error:
             false
         }
     }
 
     private mutating func sendNextCommand() throws -> SendableChunks? {
-        guard !isWaitingForContinuationRequest else { return nil }
+        guard self.acceptsCommands, !isWaitingForContinuationRequest else { return nil }
 
         guard let (command, promise) = self.queuedCommands.popFirst() else {
             preconditionFailure("You can't send a non-existent command")
@@ -774,8 +865,8 @@ extension ClientStateMachine {
             // if we're waiting for a continuation request
             // the by definition we can't do anything
             return nil
-        case .error:
-            preconditionFailure("Already in error state, make sure to handle errors appropriately.")
+        case .error, .byeReceived:
+            preconditionFailure("Can't send in state \(self.state); `acceptsCommands` guards this.")
         }
     }
 
@@ -887,5 +978,17 @@ extension ClientStateMachine {
             chunks: [self.handOutAppendChunk(chunk, nextStep, context: context, append: appendingStateMachine)],
             nextContext: nil
         )
+    }
+}
+
+extension Response {
+    /// The text of `* BYE`, or of a fatal response; `nil` for any other response.
+    fileprivate var byeText: ResponseText? {
+        switch self {
+        case .untagged(.conditionalState(.bye(let text))), .fatal(let text):
+            text
+        case .untagged, .fetch, .tagged, .authenticationChallenge, .idleStarted:
+            nil
+        }
     }
 }

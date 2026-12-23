@@ -318,32 +318,31 @@ struct AppendLiteralTests {
         #expect(error as? ChannelError == .ioOnClosedChannel)
     }
 
-    /// `* BYE` is untagged: forwarded, and the part stays pending until the channel closes.
-    @Test("BYE while waiting for an APPEND literal's + is forwarded; close fails the part's write")
+    /// `* BYE` is untagged: forwarded, then the part fails; the rest of it is never sent.
+    @Test("BYE while waiting for an APPEND literal's + is forwarded and fails the part's write")
     func byeWhileWaitingForLiteral() {
         var helper = IMAPClientHandlerTests.Helper()
+        let text = ResponseText(code: nil, text: "shutting down")
 
         let start = helper.writeOutbound(.append(.start(tag: "A1", appendingTo: .init("å"))), wait: false)
         #expect(helper.drainOutbound() == "A1 APPEND {2}\r\n")
 
         helper.writeInbound("* BYE shutting down\r\n")
-        helper.expectInbound(.untagged(.conditionalState(.bye(.init(code: nil, text: "shutting down")))))
-        #expect(helper.outcome(of: start) == nil)
-        #expect(helper.drainOutbound() == "")
-
-        #expect(throws: Never.self) { try helper.channel.close().wait() }
+        helper.expectInbound(.untagged(.conditionalState(.bye(text))))
         guard case .failure(let error) = helper.outcome(of: start) else {
             Issue.record("APPEND start should fail, not \(String(describing: helper.outcome(of: start)))")
             return
         }
-        #expect(error as? ChannelError == .ioOnClosedChannel)
+        #expect(error as? ServerSentBye == ServerSentBye(text: text))
+        #expect(helper.drainOutbound() == "")
     }
 
     /// The parser never produces `Response.fatal`, so this drives `ClientStateMachine` directly.
     @Test("fatal response while waiting for an APPEND literal's + fails the part's write")
-    func fatalWhileWaitingForLiteral() {
+    func fatalWhileWaitingForLiteral() throws {
         let eventLoop = EmbeddedEventLoop()
         var stateMachine = ClientStateMachine(encodingOptions: .fixed(.rfc3501))
+        let bye = ServerSentBye(text: .init(text: "Autologout"))
 
         let start = eventLoop.makePromise(of: Void.self)
         #expect(throws: Never.self) {
@@ -355,23 +354,12 @@ struct AppendLiteralTests {
             return
         }
 
-        // The error carries the part's promise; IMAPClientHandler fails it.
-        do {
-            _ = try stateMachine.receiveResponse(.fatal(.init(text: "Autologout")))
-            Issue.record("A fatal response must throw")
-            start.succeed()
-        } catch let error as UnexpectedResponse {
-            #expect(error.kind == .appendNotWaitingForTaggedResponse)
-            #expect(error.activePromise?.futureResult === start.futureResult)
-            start.fail(error)
-        } catch {
-            Issue.record("Unexpected error \(error)")
-            start.fail(error)
-        }
-        #expect(stateMachine.state == .error)
+        // Handled like BYE: IMAPClientHandler fails the part's promise.
+        #expect(try stateMachine.receiveResponse(.fatal(bye.text)) == [.failAfterBye(start, bye)])
+        start.fail(bye)
 
         // Nothing more is sent, and the promise isn't handed out a second time.
-        #expect(throws: InvalidClientState.self) {
+        #expect(throws: ServerSentBye.self) {
             try stateMachine.sendCommand(
                 .append(.beginMessage(message: .init(options: .none, data: .init(byteCount: 5))))
             )

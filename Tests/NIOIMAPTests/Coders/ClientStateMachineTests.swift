@@ -307,16 +307,20 @@ extension ClientStateMachineTests {
         #expect(stateMachine.state == .error)
     }
 
-    @Test("a fatal response during IDLE is an error")
-    func fatalWhileIdlingIsAnError() {
+    @Test("a fatal response during IDLE is handled like BYE")
+    func fatalWhileIdlingIsBye() throws {
         var stateMachine = makeStateMachine()
         #expect(throws: Never.self) { try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart))) }
         #expect(throws: Never.self) {
             try stateMachine.receiveContinuationRequest(.responseText(.init(text: "idling")))
         }
 
-        #expect(throws: UnexpectedResponse.self) { try stateMachine.receiveResponse(.fatal(.init(text: "Autologout"))) }
-        #expect(stateMachine.state == .error)
+        #expect(try stateMachine.receiveResponse(.fatal(.init(text: "Autologout"))) == [])
+        guard case .byeReceived = stateMachine.state else {
+            Issue.record("BYE should be recorded, not \(stateMachine.state)")
+            return
+        }
+        #expect(throws: ServerSentBye.self) { try stateMachine.sendCommand(.idleDone) }
     }
 
     @Test(
@@ -1188,5 +1192,259 @@ extension ClientStateMachineTests {
 
         #expect(throws: InvalidCommandForState.self) { try stateMachine.receiveContinuationRequest(Self.idleStarted) }
         #expect(stateMachine.state == .error)
+    }
+}
+
+// MARK: - BYE
+
+// After `* BYE` the client writes nothing more (RFC 3501 §7.1.5): parts not fully written fail with
+// `ServerSentBye`, and so does any part written later. Responses are still accepted, e.g. LOGOUT's
+// tagged OK (RFC 3501 §6.1.3).
+extension ClientStateMachineTests {
+    private static let byeText = ResponseText(text: "shutting down")
+    private static let bye = Response.untagged(.conditionalState(.bye(byeText)))
+    private static let serverSentBye = ServerSentBye(text: byeText)
+    private static let continuation = ContinuationRequest.responseText(.init(text: "go ahead"))
+
+    private static func tagged(_ tag: Command.Tag) -> Response {
+        .tagged(.init(tag: tag, state: .ok(.init(text: "done"))))
+    }
+
+    /// What `A1` is doing when BYE arrives.
+    enum ByeSetup: CaseIterable, Sendable {
+        /// `A1 LOGOUT`, nothing else pending.
+        case logout
+        /// `A1 IDLE`, before its `+`.
+        case idleWaitingForConfirmation
+        /// `A1 IDLE`, after its `+`.
+        case idling
+        /// `A1 AUTHENTICATE`, before its first challenge.
+        case authenticating
+        /// `A1 APPEND`, its message literal header sent, before its `+`.
+        case appendingMessage
+        /// `A1 APPEND` to a mailbox sent as a literal, before its `+`.
+        case appendingLiteral
+        /// `A1 LOGIN` with a literal, before its `+`.
+        case literalContinuation
+
+        func makeStateMachine() throws -> ClientStateMachine {
+            var stateMachine = ClientStateMachine(encodingOptions: .fixed(.rfc3501))
+            switch self {
+            case .logout:
+                _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .logout)))
+            case .idleWaitingForConfirmation:
+                _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+            case .idling:
+                _ = try stateMachine.sendCommand(.tagged(.init(tag: "A1", command: .idleStart)))
+                _ = try stateMachine.receiveContinuationRequest(ClientStateMachineTests.continuation)
+            case .authenticating:
+                _ = try stateMachine.sendCommand(
+                    .tagged(.init(tag: "A1", command: .authenticate(mechanism: .gssAPI, initialResponse: nil)))
+                )
+            case .appendingMessage:
+                _ = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .inbox)))
+                _ = try stateMachine.sendCommand(
+                    .append(.beginMessage(message: .init(options: .init(), data: .init(byteCount: 5))))
+                )
+            case .appendingLiteral:
+                _ = try stateMachine.sendCommand(.append(.start(tag: "A1", appendingTo: .init("å"))))
+            case .literalContinuation:
+                _ = try stateMachine.sendCommand(
+                    .tagged(.init(tag: "A1", command: .login(username: "å", password: "x")))
+                )
+            }
+            return stateMachine
+        }
+    }
+
+    @Test("+ after BYE is an error", arguments: ByeSetup.allCases)
+    func continuationAfterByeIsAnError(setup: ByeSetup) throws {
+        var stateMachine = try setup.makeStateMachine()
+
+        #expect(try stateMachine.receiveResponse(Self.bye) == [])
+        guard case .byeReceived = stateMachine.state else {
+            Issue.record("BYE should be recorded, not \(stateMachine.state)")
+            return
+        }
+        let error = #expect(throws: UnexpectedContinuationRequest.self) {
+            try stateMachine.receiveContinuationRequest(Self.continuation)
+        }
+        #expect(error?.kind == .afterBye)
+        #expect(stateMachine.state == .error)
+    }
+
+    @Test("after BYE, A1's tagged response is accepted and nothing more is sent", arguments: ByeSetup.allCases)
+    func taggedResponseAfterByeIsAccepted(setup: ByeSetup) throws {
+        var stateMachine = try setup.makeStateMachine()
+
+        #expect(try stateMachine.receiveResponse(Self.bye) == [])
+        #expect(try stateMachine.receiveResponse(Self.tagged("A1")) == [])
+        #expect(try stateMachine.receiveResponse(Self.bye) == [])
+
+        let error = #expect(throws: ServerSentBye.self) {
+            try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)))
+        }
+        #expect(error == Self.serverSentBye)
+        #expect(try stateMachine.flush() == [])
+        #expect(!stateMachine.isWaitingForContinuationRequest)
+    }
+
+    @Test("a fatal response is handled like BYE", arguments: ByeSetup.allCases)
+    func fatalIsBye(setup: ByeSetup) throws {
+        var viaFatal = try setup.makeStateMachine()
+        var viaBye = try setup.makeStateMachine()
+        #expect(try viaFatal.receiveResponse(.fatal(Self.byeText)) == viaBye.receiveResponse(Self.bye))
+        #expect(viaFatal.state == viaBye.state)
+        guard case .byeReceived = viaFatal.state else {
+            Issue.record("BYE should be recorded, not \(viaFatal.state)")
+            return
+        }
+    }
+
+    @Test("a fatal response fails unsent parts like BYE")
+    func fatalFailsUnsentPartsLikeBye() throws {
+        let loop = EmbeddedEventLoop()
+        let login = loop.makePromise(of: Void.self)
+        let noop = loop.makePromise(of: Void.self)
+        // The same parts, with the same promises, in two state machines.
+        func makeStateMachine() throws -> ClientStateMachine {
+            var stateMachine = ClientStateMachine(encodingOptions: .fixed(.rfc3501))
+            _ = try stateMachine.sendCommand(
+                .tagged(.init(tag: "A1", command: .login(username: "å", password: "x"))),
+                promise: login
+            )
+            _ = try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: noop)
+            return stateMachine
+        }
+        var viaFatal = try makeStateMachine()
+        var viaBye = try makeStateMachine()
+
+        let expected: [ResponseAction] = [
+            .failAfterBye(login, Self.serverSentBye),
+            .failAfterBye(noop, Self.serverSentBye),
+        ]
+        #expect(try viaFatal.receiveResponse(.fatal(Self.byeText)) == expected)
+        #expect(try viaBye.receiveResponse(Self.bye) == expected)
+        #expect(viaFatal.state == viaBye.state)
+        login.fail(Self.serverSentBye)
+        noop.fail(Self.serverSentBye)
+    }
+
+    @Test("BYE fails the part waiting for + and the queued ones, in write order")
+    func byeFailsUnsentPartsInWriteOrder() throws {
+        var stateMachine = makeStateMachine()
+        let loop = EmbeddedEventLoop()
+        let login = loop.makePromise(of: Void.self)
+        let flushed = loop.makePromise(of: Void.self)
+        let unflushed = loop.makePromise(of: Void.self)
+        _ = try stateMachine.sendCommand(
+            .tagged(.init(tag: "A1", command: .login(username: "å", password: "x"))),
+            promise: login
+        )
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: flushed) == nil)
+        #expect(try stateMachine.flush() == [])
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A3", command: .noop)), promise: unflushed) == nil)
+
+        #expect(
+            try stateMachine.receiveResponse(Self.bye) == [
+                .failAfterBye(login, Self.serverSentBye),
+                .failAfterBye(flushed, Self.serverSentBye),
+                .failAfterBye(unflushed, Self.serverSentBye),
+            ]
+        )
+        #expect(stateMachine.channelInactive() == [])
+        for promise in [login, flushed, unflushed] {
+            promise.fail(Self.serverSentBye)
+        }
+
+        // A1 was partly sent, so the server may answer it. A2 was never sent.
+        #expect(try stateMachine.receiveResponse(Self.tagged("A1")) == [])
+        let error = #expect(throws: UnexpectedResponse.self) {
+            try stateMachine.receiveResponse(Self.tagged("A2"))
+        }
+        #expect(error?.kind == .commandCompletionWithUnknownTag(tag: "A2"))
+    }
+
+    @Test("BYE fails a DONE held for the IDLE confirmation, and what's queued behind it")
+    func byeFailsHeldDone() throws {
+        var stateMachine = try ByeSetup.idleWaitingForConfirmation.makeStateMachine()
+        let loop = EmbeddedEventLoop()
+        let done = loop.makePromise(of: Void.self)
+        let noop = loop.makePromise(of: Void.self)
+        #expect(try stateMachine.sendCommand(.idleDone, promise: done) == nil)
+        #expect(try stateMachine.sendCommand(.tagged(.init(tag: "A2", command: .noop)), promise: noop) == nil)
+        #expect(try stateMachine.flush() == [])
+
+        #expect(
+            try stateMachine.receiveResponse(Self.bye) == [
+                .failAfterBye(done, Self.serverSentBye),
+                .failAfterBye(noop, Self.serverSentBye),
+            ]
+        )
+        done.fail(Self.serverSentBye)
+        noop.fail(Self.serverSentBye)
+        #expect(try stateMachine.flush() == [])
+        #expect(throws: UnexpectedContinuationRequest.self) {
+            try stateMachine.receiveContinuationRequest(Self.continuation)
+        }
+    }
+
+    @Test("BYE fails APPEND message bytes waiting for +")
+    func byeFailsQueuedAppendBytes() throws {
+        var stateMachine = try ByeSetup.appendingMessage.makeStateMachine()
+        let loop = EmbeddedEventLoop()
+        let bytes = loop.makePromise(of: Void.self)
+        #expect(try stateMachine.sendCommand(.append(.messageBytes("hello")), promise: bytes) == nil)
+        #expect(try stateMachine.flush() == [])
+
+        #expect(try stateMachine.receiveResponse(Self.bye) == [.failAfterBye(bytes, Self.serverSentBye)])
+        bytes.fail(Self.serverSentBye)
+        #expect(stateMachine.channelInactive() == [])
+    }
+
+    @Test(
+        "a part sent after BYE throws ServerSentBye",
+        arguments: [
+            CommandStreamPart.tagged(.init(tag: "A2", command: .noop)),
+            .idleDone,
+            .append(.messageBytes("hello")),
+        ]
+    )
+    func partAfterByeThrows(part: CommandStreamPart) throws {
+        var stateMachine = try ByeSetup.idling.makeStateMachine()
+        #expect(try stateMachine.receiveResponse(Self.bye) == [])
+
+        let error = #expect(throws: ServerSentBye.self) { try stateMachine.sendCommand(part) }
+        #expect(error == Self.serverSentBye)
+        #expect(try stateMachine.flush() == [])
+        // Still accepts responses.
+        #expect(try stateMachine.receiveResponse(.untagged(.mailboxData(.exists(1)))) == [])
+    }
+
+    @Test("BYE after an error is an error too")
+    func byeAfterErrorIsAnError() throws {
+        var stateMachine = makeStateMachine()
+        #expect(throws: UnexpectedContinuationRequest.self) {
+            try stateMachine.receiveContinuationRequest(Self.continuation)
+        }
+        #expect(stateMachine.state == .error)
+
+        let error = #expect(throws: UnexpectedResponse.self) { try stateMachine.receiveResponse(Self.bye) }
+        #expect(error?.kind == .errorState)
+        #expect(stateMachine.state == .error)
+    }
+
+    /// The channel may close between BYE and LOGOUT's tagged OK in the same read.
+    @Test("channelInactive after BYE keeps accepting responses")
+    func channelInactiveAfterByeKeepsAcceptingResponses() throws {
+        var stateMachine = try ByeSetup.logout.makeStateMachine()
+        #expect(try stateMachine.receiveResponse(Self.bye) == [])
+
+        #expect(stateMachine.channelInactive() == [])
+        guard case .byeReceived = stateMachine.state else {
+            Issue.record("Should still be after BYE, not \(stateMachine.state)")
+            return
+        }
+        #expect(try stateMachine.receiveResponse(Self.tagged("A1")) == [])
     }
 }

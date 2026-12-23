@@ -34,7 +34,8 @@ public enum ResponseOrContinuationRequest: Hashable, Sendable {
 /// Exactly one tagged response is sent for each command, with a tag matching the original command.
 ///
 /// **Special responses** handle authentication challenges (``authenticationChallenge(_:)``),
-/// fatal server errors (``fatal(_:)``), and IDLE extension state (``idleStarted``).
+/// IDLE extension state (``idleStarted``), and `BYE` sent by a server (``fatal(_:)``).
+/// Clients receive `BYE` as an untagged response instead.
 /// ``fetch(_:)`` is specially handled to enable efficient streaming of large messages.
 ///
 /// ### Example
@@ -108,20 +109,21 @@ public enum Response: Hashable, Sendable {
     /// - SeeAlso: ``TaggedResponse``, [RFC 3501 Section 7.1](https://datatracker.ietf.org/doc/html/rfc3501#section-7.1)
     case tagged(TaggedResponse)
 
-    /// A fatal response indicating an unrecoverable error.
+    /// A BYE response for a server to send when it closes the connection.
     ///
-    /// Fatal responses (typically `BYE`) indicate that the server has encountered an unrecoverable
-    /// error and is terminating the connection. After a fatal response, the client should close
-    /// the connection and may reconnect if desired.
+    /// This case encodes as an untagged `BYE`. The parser never produces it, so don't match it
+    /// to detect `BYE` on a client. Instead, match ``Response/untagged(_:)`` containing
+    /// ``ResponsePayload/conditionalState(_:)`` with ``UntaggedStatus/bye(_:)``.
+    ///
+    /// After `BYE`, `IMAPClientHandler` fails writes waiting for `+`, writes queued behind them, and
+    /// later writes with `ServerSentBye`. Writes already passed to the channel before `BYE` still go
+    /// out on the next flush. It still forwards responses, e.g. the tagged `OK` for `LOGOUT`.
     ///
     /// ### Example
     ///
     /// ```
     /// S: * BYE Server shutting down
     /// ```
-    ///
-    /// The line is wrapped as ``Response/fatal(_:)`` containing a ``ResponseText`` with the
-    /// server's message.
     ///
     /// - SeeAlso: ``ResponseText``, [RFC 3501 Section 7.1.3](https://datatracker.ietf.org/doc/html/rfc3501#section-7.1.3)
     case fatal(ResponseText)
