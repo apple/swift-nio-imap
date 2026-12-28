@@ -39,7 +39,7 @@ struct OptionExtensionTests {
     }
 
     /// Written verbatim, so every tag we accept has to parse back unchanged.
-    @Test("valid standard tags round-trip", arguments: ["REMOTE", "MYEXT", "ACME-SORT", "X.1"])
+    @Test("valid standard tags round-trip", arguments: ["REMOTE", "MYEXT", "X.1"])
     func validStandardTagsRoundTrip(_ string: String) throws {
         let tag = try #require(OptionExtensionKind.Standard(string))
         #expect(String(tag) == string)
@@ -93,7 +93,17 @@ struct OptionExtensionTests {
         ParseFixture.optionExtension(
             "ACME-SORT",
             ")",
-            expected: .success(.init(key: .standard("ACME-SORT"), value: nil))
+            expected: .success(.init(key: .vendor("ACME-SORT"), value: nil))
+        ),
+        ParseFixture.optionExtension(
+            "X-FOO (\"value\")",
+            ")",
+            expected: .success(.init(key: .vendor("X-FOO"), value: .string("value")))
+        ),
+        ParseFixture.optionExtension(
+            "X-FOO-BAR",
+            ")",
+            expected: .success(.init(key: .vendor("X-FOO-BAR"), value: nil))
         ),
         ParseFixture.optionExtension("", "", expected: .incompleteMessage),
     ])

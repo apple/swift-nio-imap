@@ -2256,9 +2256,12 @@ extension GrammarParser {
         return try buffer.composite(tracker: tracker) {
             buffer,
             tracker throws(ParseFailure) -> KeyValue<OptionExtensionKind, OptionValueComp?> in
+            // Every vendor tag is also an atom (because `-` is an ATOM-CHAR), so try the
+            // vendor form first; otherwise the standard parser consumes it and vendor tags
+            // never round-trip.
             let type = try buffer.parseOneOf(
-                { b, t throws(ParseFailure) in try parseOptionExtensionKind_standard(buffer: &b, tracker: t) },
                 { b, t throws(ParseFailure) in try parseOptionExtensionKind_vendor(buffer: &b, tracker: t) },
+                { b, t throws(ParseFailure) in try parseOptionExtensionKind_standard(buffer: &b, tracker: t) },
                 tracker: tracker
             )
             let value = try buffer.parseOptional(tracker: tracker) {
