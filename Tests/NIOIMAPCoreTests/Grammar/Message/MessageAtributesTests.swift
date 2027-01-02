@@ -111,6 +111,8 @@ struct MessageAttributeTests {
             .nilBody(.body(section: .init(part: [4], kind: .text), offset: 5)),
             "BODY[4.TEXT]<5> NIL"
         ),
+        EncodeFixture.messageAttribute(.nilBody(.binary(section: [4], offset: nil)), "BINARY[4] NIL"),
+        EncodeFixture.messageAttribute(.nilBody(.binary(section: [4], offset: 5)), "BINARY[4]<5> NIL"),
     ])
     func encode(_ fixture: EncodeFixture<MessageAttribute>) {
         fixture.checkEncoding()
