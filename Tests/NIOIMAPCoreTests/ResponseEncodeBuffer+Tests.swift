@@ -62,7 +62,40 @@ struct ResponseEncodeBufferTests {
         buffer.writeFetchResponse(.streamingEnd)
         buffer.writeFetchResponse(.finish)
         let outputString = String(buffer: buffer.readBytes())
-        #expect(outputString == "* 1 FETCH (BINARY {5}\r\nhello)\r\n")
+        #expect(outputString == "* 1 FETCH (BINARY[] {5}\r\nhello)\r\n")
+    }
+
+    @Test(
+        "a streamed attribute parses back as what was encoded",
+        arguments: [
+            .binary(section: [], offset: nil),
+            .binary(section: [1, 2], offset: nil),
+            .binary(section: [1, 2], offset: 77),
+            .body(section: .init(part: [1, 2], kind: .text), offset: 77),
+        ] as [StreamingKind]
+    )
+    func streamedAttributeRoundTrips(kind: StreamingKind) throws {
+        let responses: [FetchResponse] = [
+            .start(1),
+            .streamingBegin(kind: kind, byteCount: 5),
+            .streamingBytes("hello"),
+            .streamingEnd,
+            .simpleAttribute(.nilBody(kind)),
+            .finish,
+        ]
+        var encoded = ResponseEncodeBuffer(options: .rfc3501, loggingMode: false)
+        for response in responses {
+            encoded.writeFetchResponse(response)
+        }
+
+        var input = IMAPInputBuffer()
+        input.append(Array(String(buffer: encoded.readBytes()).utf8))
+        var parser = ResponseParser()
+        var parsed: [ResponseOrContinuationRequest] = []
+        while let response = try parser.parseResponseStream(buffer: &input) {
+            parsed.append(response)
+        }
+        #expect(parsed == responses.map { .response(.fetch($0)) })
     }
 
     /// A server handler keeps one of these for the whole connection and drains it after every

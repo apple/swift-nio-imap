@@ -110,6 +110,12 @@ private struct ResponseTests {
                 sut: StreamingKind.body(section: .init(part: [2, 3], kind: .header), offset: 1234),
                 expected: "BODY[2.3.HEADER]<1234>"
             ),
+            DebugStringFixture(sut: StreamingKind.binary(section: [], offset: nil), expected: "BINARY[]"),
+            DebugStringFixture(sut: StreamingKind.binary(section: [2, 3], offset: nil), expected: "BINARY[2.3]"),
+            DebugStringFixture(
+                sut: StreamingKind.binary(section: [2, 3], offset: 1234),
+                expected: "BINARY[2.3]<1234>"
+            ),
             DebugStringFixture(sut: StreamingKind.rfc822, expected: "RFC822"),
             DebugStringFixture(sut: StreamingKind.rfc822Text, expected: "RFC822.TEXT"),
             DebugStringFixture(sut: StreamingKind.rfc822Header, expected: "RFC822.HEADER"),
